@@ -10,9 +10,11 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 
 
 def build_crc_dll():
-    """若找到 MinGW/gcc 则重编译 CRC64 加速 DLL；否则复用仓库内已编译的 DLL。"""
+    """仅在 DLL 缺失或 C 源码更新时重编译；否则复用仓库内 DLL，避免打包产生无意义二进制改动。"""
     dll = os.path.join(HERE, "crc64_fast.dll")
     src = os.path.join(HERE, "crc64_fast.c")
+    if os.path.exists(dll) and os.path.exists(src) and os.path.getmtime(dll) >= os.path.getmtime(src):
+        return dll
     candidates = ["gcc"]
     for base in (r"C:\Qt\Tools\mingw1310_64\bin", r"C:\mingw64\bin", r"C:\msys64\mingw64\bin"):
         candidates.append(os.path.join(base, "gcc.exe"))
