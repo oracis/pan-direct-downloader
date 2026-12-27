@@ -21,4 +21,5 @@ CMD = [
 ]
 
 if __name__ == "__main__":
-    raise SystemExit(subprocess.call(CMD, cwd=HERE))
+    # 固定参数列表 + shell=False，不接受任何外部输入，避免命令注入
+    raise SystemExit(subprocess.run(CMD, cwd=HERE, shell=False, check=False).returncode)

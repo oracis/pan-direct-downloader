@@ -23,7 +23,12 @@ def cookies_to_header(cookies) -> str:
 
 
 def saved_cookie_header() -> str:
-    """若本机已有持久化的浏览器登录态，直接离线读取其 Cookie（不启动浏览器）。"""
+    """读取本机已保存的百度登录态 Cookie。
+
+    通过无界面的 Edge（headless）打开本地 PROFILE_DIR 持久化上下文并读取其 Cookie：
+    会启动一个后台 Edge 进程，但不弹出可见窗口、不访问其他浏览器配置、不自动抓取新凭据。
+    若没有已保存的登录态则返回空串；需要新登录时请由用户调用 launch_login() 本人扫码。
+    """
     if not os.path.isdir(PROFILE_DIR):
         return ""
     try:
