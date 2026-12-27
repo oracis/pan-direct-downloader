@@ -20,7 +20,9 @@ import baidu_dl
 import baidu_login
 from quark_dl import QuarkShare, GUEST_UA, human_size, safe_name
 from i18n import Translator, LANGUAGES, save_lang, normalize_lang
-from share_utils import normalize_share_text, free_space, remaining_bytes
+from share_utils import normalize_share_text, free_space, remaining_bytes, RateLimiter
+from crc64_utils import digest_from_headers, verify_digest
+from notify_utils import SleepGuard, show_toast
 
 # ---------------------------------------------------------------- 配色
 BG = "#f4f6fa"
@@ -114,6 +116,11 @@ class App:
         self.login_state_var = tk.StringVar(value=self.t("not_logged_in"))
         self.auto_retry_var = tk.BooleanVar(value=True)
         self.parallel_var = tk.BooleanVar(value=True)
+        self.notify_var = tk.BooleanVar(value=True)
+        self.keep_awake_var = tk.BooleanVar(value=True)
+        self.max_workers_var = tk.StringVar(value="8")
+        self.speed_limit_var = tk.StringVar(value="0")
+        self.sleep_guard = SleepGuard()
         self.filter_var = tk.StringVar()
         self.info_var = tk.StringVar(value=self.t("initial_info"))
         self.stat_var = tk.StringVar(value=self.t("no_selection_stat"))
@@ -329,10 +336,26 @@ class App:
         self.btn_cancel = ttk.Button(row, text=self.t("cancel"), command=self.on_cancel, state="disabled")
         self.btn_cancel.pack(side=tk.LEFT, padx=(6, 0))
 
-        ttk.Checkbutton(c3, text=self.t("auto_retry"),
-                        variable=self.auto_retry_var).pack(anchor="w", pady=(6, 0))
-        ttk.Checkbutton(c3, text=self.t("parallel_accel"),
-                        variable=self.parallel_var).pack(anchor="w")
+        opt1 = ttk.Frame(c3, style="Card.TFrame")
+        opt1.pack(fill=tk.X, pady=(6, 0))
+        ttk.Checkbutton(opt1, text=self.t("auto_retry"),
+                        variable=self.auto_retry_var).pack(side=tk.LEFT, padx=(0, 14))
+        ttk.Checkbutton(opt1, text=self.t("parallel_accel"),
+                        variable=self.parallel_var).pack(side=tk.LEFT)
+
+        opt2 = ttk.Frame(c3, style="Card.TFrame")
+        opt2.pack(fill=tk.X, pady=(4, 0))
+        ttk.Checkbutton(opt2, text=self.t("notify_done"),
+                        variable=self.notify_var).pack(side=tk.LEFT, padx=(0, 10))
+        ttk.Checkbutton(opt2, text=self.t("prevent_sleep"),
+                        variable=self.keep_awake_var).pack(side=tk.LEFT, padx=(0, 14))
+        ttk.Label(opt2, text=self.t("max_workers"), style="CardSub.TLabel").pack(side=tk.LEFT)
+        self.workers_combo = ttk.Combobox(
+            opt2, textvariable=self.max_workers_var,
+            values=("1", "2", "4", "6", "8", "12", "16"), state="readonly", width=4)
+        self.workers_combo.pack(side=tk.LEFT, padx=(4, 10))
+        ttk.Label(opt2, text=self.t("speed_limit"), style="CardSub.TLabel").pack(side=tk.LEFT)
+        ttk.Entry(opt2, textvariable=self.speed_limit_var, width=8).pack(side=tk.LEFT, padx=(4, 0))
         self.prog = ttk.Progressbar(c3, orient="horizontal", mode="determinate")
         self.prog.pack(fill=tk.X, pady=(8, 4))
         ttk.Label(c3, textvariable=self.info_var, style="CardSub.TLabel").pack(anchor="w")
@@ -709,6 +732,10 @@ class App:
     def _set_busy(self, busy: bool, paused: bool = False):
         self.busy = busy
         self._paused = bool(busy and paused)
+        if busy and not paused and self.keep_awake_var.get():
+            self.sleep_guard.acquire()
+        else:
+            self.sleep_guard.release()
         self.btn_list.configure(state="disabled" if busy else "normal")
         self.btn_restore.configure(state="disabled" if busy else "normal")
         self.btn_export.configure(state="disabled" if busy else "normal")
@@ -755,8 +782,22 @@ class App:
         self.prog["value"] = 0
         self._set_info("msg_resuming")
         self._log(self.t("msg_resume_download", count=len(remain)))
+        workers, limit_kb = self._perf_opts()
         threading.Thread(target=self._worker_download, args=(
-            remain, out, self.auto_retry_var.get(), self.parallel_var.get()), daemon=True).start()
+            remain, out, self.auto_retry_var.get(), self.parallel_var.get(),
+            workers, limit_kb), daemon=True).start()
+
+    def _perf_opts(self):
+        """在主线程快照性能设置，避免后台线程读取 Tk 控件。"""
+        try:
+            workers = max(1, min(16, int(self.max_workers_var.get().strip())))
+        except Exception:
+            workers = 8
+        try:
+            limit_kb = max(0, min(1000000, int(float(self.speed_limit_var.get().strip() or 0))))
+        except Exception:
+            limit_kb = 0
+        return workers, limit_kb
 
     def on_cancel(self):
         self._pause_requested = False
@@ -819,10 +860,13 @@ class App:
         self._set_busy(True, paused=False)
         self.prog["value"] = 0
         self._log(self.t("msg_start_download", count=len(picked), out=out))
+        workers, limit_kb = self._perf_opts()
         threading.Thread(target=self._worker_download, args=(
-            picked, out_abs, self.auto_retry_var.get(), self.parallel_var.get()), daemon=True).start()
+            picked, out_abs, self.auto_retry_var.get(), self.parallel_var.get(),
+            workers, limit_kb), daemon=True).start()
 
-    def _worker_download(self, picked, out_root, auto_retry=True, parallel=True):
+    def _worker_download(self, picked, out_root, auto_retry=True, parallel=True,
+                         max_workers=8, limit_kb=0):
         qs = self.share
         out_root = os.path.abspath(out_root)
         total_bytes = sum(e["size"] for e in picked)
@@ -830,6 +874,10 @@ class App:
         ok = fail = skip = 0
         done_map = {}
         failed = []
+        limiter = RateLimiter(limit_kb * 1024)
+        self._post("log", self.t("log_perf", workers=max_workers,
+                                 limit=self.t("limit_unlimited") if limit_kb <= 0
+                                 else self.t("limit_value", limit=limit_kb)))
 
         for idx, e in enumerate(picked, 1):
             if self.cancel.is_set():
@@ -877,7 +925,8 @@ class App:
                 self._post("progress", pct, label)
 
             success = self._download_auto(qs, e, dest, e["size"], on_progress,
-                                          auto_retry=auto_retry, parallel=parallel)
+                                          auto_retry=auto_retry, parallel=parallel,
+                                          max_workers=max_workers, limiter=limiter)
             if success:
                 done_map[e["fid"]] = dest
                 ok += 1
@@ -901,10 +950,12 @@ class App:
                 return path
         return None
 
-    def _download_auto(self, qs, entry, dest, expect_size, progress_cb, auto_retry=True, parallel=True):
-        """自动续连下载：每轮重新取直链，按 .part 已下字节 Range 续传；百度可多线程分块。"""
+    def _download_auto(self, qs, entry, dest, expect_size, progress_cb,
+                       auto_retry=True, parallel=True, max_workers=8, limiter=None):
+        """自动续连下载：每轮重新取直链，按 .part 已下字节 Range 续传；完成后校验服务端摘要。"""
         os.makedirs(os.path.dirname(os.path.abspath(dest)), exist_ok=True)
         part = dest + ".part"
+        digest = [None]
         dl = requests.Session()
         dl.headers.update({"User-Agent": GUEST_UA, "Accept": "*/*"})
         # 百度登录态直链需带账号 Cookie 与 Referer，否则可能被 403 拒绝
@@ -929,9 +980,8 @@ class App:
                     continue
             have = os.path.getsize(part) if os.path.exists(part) else 0
             if expect_size and have >= expect_size:
-                self._on_baidu_progress(qs, full=True)
-                os.replace(part, dest)
-                return True
+                self._on_baidu_progress(qs, full=True, max_workers=max_workers)
+                return self._finalize_part(part, dest, digest)
 
             # 每轮重新取直链，解决百度/夸克直链过期问题
             try:
@@ -957,10 +1007,11 @@ class App:
             if url and parallel and expect_size > 0:
                 ok, reason, fatal = self._download_parallel(
                     dl, url, part, dest, have, expect_size, progress_cb,
-                    workers=self._workers_for(qs),
-                    is_baidu=isinstance(qs, baidu_dl.BaiduShare))
+                    workers=self._workers_for(qs, max_workers),
+                    is_baidu=isinstance(qs, baidu_dl.BaiduShare),
+                    limiter=limiter, digest=digest)
                 if ok:
-                    self._on_baidu_progress(qs, full=True)
+                    self._on_baidu_progress(qs, full=True, max_workers=max_workers)
                     return True
                 have = os.path.getsize(part) if os.path.exists(part) else 0
                 if fatal:
@@ -976,14 +1027,18 @@ class App:
                 headers = {"Range": f"bytes={start}-"} if start > 0 else {}
                 try:
                     with dl.get(url, headers=headers, stream=True, timeout=(15, 90)) as r:
+                        if digest[0] is None:
+                            digest[0] = digest_from_headers(r.headers)
                         if r.status_code == 416:
                             if expect_size and have >= expect_size:
-                                os.replace(part, dest)
-                                return True
+                                return self._finalize_part(part, dest, digest)
                             with dl.get(url, stream=True, timeout=(15, 90)) as r2:
                                 r2.raise_for_status()
-                                if self._write_stream(r2, part, dest, 0, "wb", expect_size, progress_cb):
-                                    self._on_baidu_progress(qs, full=True)
+                                if digest[0] is None:
+                                    digest[0] = digest_from_headers(r2.headers)
+                                if self._write_stream(r2, part, dest, 0, "wb", expect_size,
+                                                      progress_cb, limiter=limiter, digest=digest):
+                                    self._on_baidu_progress(qs, full=True, max_workers=max_workers)
                                     return True
                             reason = self.t("reason_no_resume")
                         else:
@@ -1009,8 +1064,9 @@ class App:
                                 mode = "wb" if start == 0 else "ab"
                             else:
                                 mode = "ab" if start > 0 else "wb"
-                            if self._write_stream(r, part, dest, start, mode, expect_size, progress_cb):
-                                self._on_baidu_progress(qs, full=True)
+                            if self._write_stream(r, part, dest, start, mode, expect_size,
+                                                  progress_cb, limiter=limiter, digest=digest):
+                                self._on_baidu_progress(qs, full=True, max_workers=max_workers)
                                 return True
                             reason = self.t("reason_stream_end")
                 except Exception as e:
@@ -1042,9 +1098,10 @@ class App:
                 return False
         return False
 
-    def _workers_for(self, qs):
-        """按平台与风控状态选择分块并发数。"""
-        return self.risk_workers if isinstance(qs, baidu_dl.BaiduShare) else 8
+    def _workers_for(self, qs, max_workers=8):
+        """按平台与风控状态选择分块并发数；用户设置的上限作为天花板。"""
+        cap = max(1, min(16, int(max_workers or 8)))
+        return min(self.risk_workers, cap) if isinstance(qs, baidu_dl.BaiduShare) else cap
 
     def _on_baidu_risk(self, kind, qs):
         """百度风控自适应：118 降级降并发，-20 强制冷却。"""
@@ -1063,18 +1120,37 @@ class App:
             if self.risk_workers != old:
                 self._post("log", self.t("log_risk_downgrade", old=old, new=self.risk_workers))
 
-    def _on_baidu_progress(self, qs, full=False):
-        """下载有进展时逐步恢复并发档位；整文件成功则直接恢复默认 8 路。"""
+    def _on_baidu_progress(self, qs, full=False, max_workers=8):
+        """下载有进展时逐步恢复并发档位；恢复不超过用户设定的连接上限。"""
         if not isinstance(qs, baidu_dl.BaiduShare):
             return
+        cap = max(1, min(16, int(max_workers or 8)))
         self.risk_118_streak = 0
-        if self.risk_workers < 8:
-            self.risk_workers = 8 if (full or self.risk_workers >= 4) else 4
-            self.risk_level = 0 if self.risk_workers == 8 else 1
+        if self.risk_workers > cap:
+            self.risk_workers = cap
+        elif self.risk_workers < cap:
+            self.risk_workers = cap if (full or self.risk_workers >= 4) else min(4, cap)
+            self.risk_level = 0 if self.risk_workers >= min(8, cap) else 1
             self._post("log", self.t("log_risk_recover", workers=self.risk_workers))
 
+    def _finalize_part(self, part, dest, digest):
+        """校验服务端权威摘要（OSS CRC64 / 百度 MD5 / CRC32）后落盘。"""
+        ok, info = verify_digest(part, digest[0] if digest else None)
+        if not ok:
+            try:
+                os.remove(part)
+            except OSError:
+                pass
+            self._post("log", self.t("log_verify_fail", info=info))
+            return False
+        if info:
+            self._post("log", self.t("log_verify_ok", info=info))
+        os.replace(part, dest)
+        return True
+
     def _download_parallel(self, dl, url, part, dest, have, expect_size, progress_cb,
-                           workers=8, block_size=2 * 1024 * 1024, is_baidu=False):
+                           workers=8, block_size=2 * 1024 * 1024, is_baidu=False,
+                           limiter=None, digest=None):
         """多路 Range 分块并发写入同一 .part（夸克 / 百度通用），返回 (完成, 原因, 是否致命)。"""
         import concurrent.futures
 
@@ -1086,8 +1162,7 @@ class App:
                 f.truncate(have)
         remain = expect_size - have
         if remain <= 0:
-            os.replace(part, dest)
-            return True, "", False
+            return self._finalize_part(part, dest, digest), "", False
         blocks = []
         for i in range((remain + block_size - 1) // block_size):
             st = have + i * block_size
@@ -1121,6 +1196,8 @@ class App:
                         if is_baidu and code in ("31360", "31361", "31064"):
                             raise Fatal(self.t("reason_http403", code=code))
                         raise RuntimeError(self.t("reason_http403", code=code))
+                    if digest and digest[0] is None:
+                        digest[0] = digest_from_headers(r.headers)
                     if r.status_code != 206:
                         if r.status_code == 200:
                             fallback[0] = True
@@ -1135,6 +1212,8 @@ class App:
                             if abort.is_set() or self.cancel.is_set():
                                 return
                             if ch:
+                                if limiter is not None:
+                                    limiter.consume(len(ch), self.cancel)
                                 f.write(ch)
                                 with lock:
                                     written[0] += len(ch)
@@ -1174,17 +1253,19 @@ class App:
             f.truncate(keep)
 
         if k == len(blocks) and keep == expect_size:
-            os.replace(part, dest)
-            return True, "", False
+            return self._finalize_part(part, dest, digest), "", False
         return False, reason[0] or self.t("reason_partial", size=human_size(keep)), False
 
-    def _write_stream(self, resp, part, dest, start, mode, expect_size, progress_cb):
+    def _write_stream(self, resp, part, dest, start, mode, expect_size, progress_cb,
+                      limiter=None, digest=None):
         written = start
         with open(part, mode) as f:
             for chunk in resp.iter_content(quark_dl.CHUNK):
                 if self.cancel.is_set():
                     return False
                 if chunk:
+                    if limiter is not None:
+                        limiter.consume(len(chunk), self.cancel)
                     f.write(chunk)
                     written += len(chunk)
                     progress_cb(written)
@@ -1195,8 +1276,7 @@ class App:
                 with open(part, "r+b") as f:
                     f.truncate(expect_size)
             return False
-        os.replace(part, dest)
-        return True
+        return self._finalize_part(part, dest, digest)
 
     # ------------------------------------------------------------ 导出直链 / 命令
     @staticmethod
@@ -1377,7 +1457,11 @@ class App:
         self.info_var.set(msg)
         self._log("[DONE] " + msg)
         self.prog["value"] = 100.0 if ok or skip else 0
-        messagebox.showinfo(self.t("dlg_download_done"), msg)
+        if self.notify_var.get():
+            show_toast(self.root, self.t("dlg_download_done"),
+                       self.t("msg_notify_done", ok=ok, fail=fail, skip=skip))
+        else:
+            messagebox.showinfo(self.t("dlg_download_done"), msg)
 
 
 def main(argv=None):

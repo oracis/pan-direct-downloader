@@ -10,6 +10,8 @@ import ctypes
 import os
 import re
 import shutil
+import threading
+import time
 import urllib.parse
 
 # 支持带或不带 https://、带 #/list/share/... 锚点的夸克 / 百度分享链接
@@ -115,3 +117,31 @@ def remaining_bytes(picked, out_root: str) -> int:
         have = os.path.getsize(part) if os.path.exists(part) else 0
         need += max(0, int(e["size"]) - have)
     return need
+
+
+class RateLimiter:
+    """多线程共享的全局限速器（字节/秒），limit<=0 表示不限速。
+
+    使用虚拟时钟顺序分配写入时间片，所有连接合计吞吐不超过 limit，
+    且等待期间可被取消事件立即打断。
+    """
+
+    def __init__(self, limit_bps: int = 0):
+        self.limit_bps = max(0, int(limit_bps or 0))
+        self._lock = threading.Lock()
+        self._next = 0.0
+
+    def consume(self, n: int, cancel_event=None):
+        if self.limit_bps <= 0 or n <= 0:
+            return
+        now = time.monotonic()
+        with self._lock:
+            start = max(now, self._next)
+            end = start + n / self.limit_bps
+            self._next = end
+        wait = end - now
+        if wait > 0:
+            if cancel_event is not None:
+                cancel_event.wait(wait)
+            else:
+                time.sleep(wait)

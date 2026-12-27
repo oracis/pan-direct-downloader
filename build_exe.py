@@ -7,24 +7,52 @@ import subprocess
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-CMD = [
-    sys.executable, "-m", "PyInstaller",
-    "--onefile", "--noconsole", "--clean",
-    "--name", "网盘直链下载器",
-    "--hidden-import", "requests",
-    "--hidden-import", "i18n",
-    "--hidden-import", "share_utils",
-    "--hidden-import", "baidu_login",
-    "--exclude-module", "cryptography",
-    "--exclude-module", "setuptools",
-    "--exclude-module", "wheel",
-    "--exclude-module", "pytest",
-    "--distpath", HERE,
-    "--workpath", os.path.join(HERE, "_build"),
-    "--specpath", os.path.join(HERE, "_build"),
-    os.path.join(HERE, "quark_gui.py"),
-]
+
+
+def build_crc_dll():
+    """若找到 MinGW/gcc 则重编译 CRC64 加速 DLL；否则复用仓库内已编译的 DLL。"""
+    dll = os.path.join(HERE, "crc64_fast.dll")
+    src = os.path.join(HERE, "crc64_fast.c")
+    candidates = ["gcc"]
+    for base in (r"C:\Qt\Tools\mingw1310_64\bin", r"C:\mingw64\bin", r"C:\msys64\mingw64\bin"):
+        candidates.append(os.path.join(base, "gcc.exe"))
+    for cc in candidates:
+        try:
+            r = subprocess.run([cc, "-O2", "-shared", "-static-libgcc", "-o", dll, src],
+                               cwd=HERE, shell=False, capture_output=True)
+            if r.returncode == 0 and os.path.exists(dll):
+                return dll
+        except Exception:
+            continue
+    return dll if os.path.exists(dll) else None
+
+
+def main():
+    dll = build_crc_dll()
+    cmd = [
+        sys.executable, "-m", "PyInstaller",
+        "--onefile", "--noconsole", "--clean",
+        "--name", "网盘直链下载器",
+        "--hidden-import", "requests",
+        "--hidden-import", "i18n",
+        "--hidden-import", "share_utils",
+        "--hidden-import", "crc64_utils",
+        "--hidden-import", "notify_utils",
+        "--hidden-import", "baidu_login",
+        "--exclude-module", "cryptography",
+        "--exclude-module", "setuptools",
+        "--exclude-module", "wheel",
+        "--exclude-module", "pytest",
+        "--distpath", HERE,
+        "--workpath", os.path.join(HERE, "_build"),
+        "--specpath", os.path.join(HERE, "_build"),
+        os.path.join(HERE, "quark_gui.py"),
+    ]
+    if dll:
+        cmd += ["--add-binary", dll + ";."]
+    # 固定参数列表 + shell=False，不接受任何外部输入，避免命令注入
+    return subprocess.run(cmd, cwd=HERE, shell=False, check=False).returncode
+
 
 if __name__ == "__main__":
-    # 固定参数列表 + shell=False，不接受任何外部输入，避免命令注入
-    raise SystemExit(subprocess.run(CMD, cwd=HERE, shell=False, check=False).returncode)
+    raise SystemExit(main())
