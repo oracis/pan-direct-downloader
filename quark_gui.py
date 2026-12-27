@@ -1280,7 +1280,7 @@ class App:
                             reason = self.t("reason_no_resume")
                         else:
                             if r.status_code == 403:
-                                body = r.text[:400]
+                                body = url_guard.read_prefix(r, 400)
                                 m = re.search(r'error_code["\']?\s*[:=]\s*["\']?(\d+)', body)
                                 code = m.group(1) if m else ""
                                 reason = self.t("reason_http403", code=code)
@@ -1453,14 +1453,16 @@ class App:
         if record is not None:
             record["verify_ok"] = ok
             record["verify_info"] = info
-        if not ok:
+        if ok is False:
             try:
                 os.remove(part)
             except OSError:
                 pass
             self._post("log", self.t("log_verify_fail", info=info))
             return False
-        if info:
+        if ok is None:
+            self._post("log", self.t("log_verify_unver", info=info))
+        elif info:
             self._post("log", self.t("log_verify_ok", info=info))
         os.replace(part, dest)
         return True
@@ -1507,7 +1509,7 @@ class App:
                 with url_guard.guarded_get(ss, url, headers={"Range": f"bytes={st}-{en}"},
                                            stream=True, timeout=(15, 90)) as r:
                     if r.status_code == 403:
-                        body = r.text[:400]
+                        body = url_guard.read_prefix(r, 400)
                         m = re.search(r'error_code["\']?\s*[:=]\s*["\']?(\d+)', body)
                         code = m.group(1) if m else ""
                         if is_baidu and code in ("31360", "31361", "31064"):
@@ -1615,7 +1617,12 @@ class App:
 
     def _format_export(self, pairs, fmt):
         headers = [(k, v) for k, v in self._export_headers() if v]
-        lines = []
+        lines = [
+            "# 仅官方域名直链（导出前已通过白名单校验）；curl / aria2c 自行跟随跳转，"
+            "无法保留本器的逐跳域名白名单与跨源凭据剥离，如需白名单保护请用本器下载。",
+            "# Official-domain links only (allowlist-checked); curl/aria2c follow redirects "
+            "themselves without the per-hop allowlist or credential stripping.",
+        ]
         for path, url in pairs:
             name = os.path.basename(path)
             if fmt == "urls":

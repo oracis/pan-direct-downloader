@@ -144,13 +144,17 @@ def compute_digest(path, kind):
 
 
 def verify_digest(path, expected):
-    """校验整文件摘要，返回 (是否通过, 说明)。expected 为 (kind, value) 或 None。"""
+    """校验整文件摘要，返回 (状态, 说明)。
+
+    状态为 True（通过）、False（不通过）或 None（未验证：无法取得或计算服务端摘要，
+    仅完成大小校验）。expected 为 (kind, value) 或 None。
+    """
     if not expected:
-        return True, ""
+        return None, "unverified"
     kind, want = expected
     got = compute_digest(path, kind)
     if got is None:
-        return True, ""  # 无可用实现，退回大小校验
+        return None, f"{kind.upper()} unverified"
     if got == want:
         return True, f"{kind.upper()} {got}"
     return False, f"{kind.upper()} expected={want} got={got}"

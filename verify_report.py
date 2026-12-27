@@ -64,8 +64,10 @@ class ReportRecorder:
             L.append(size_line)
             if x["digest"]:
                 L.append(f"     {'服务端权威摘要':<12}: {x['digest']}" if zh else f"     {'Server digest':<12}: {x['digest']}")
-                if x["verify_info"] and x["verify_ok"]:
+                if x["verify_info"] and x["verify_ok"] is True:
                     L.append(f"     {'本地实测一致':<12}: {x['verify_info']}" if zh else f"     {'Local verified':<12}: {x['verify_info']}")
+                elif x["verify_ok"] is None:
+                    L.append(f"     {'本地未验证':<12}: {x['verify_info'] or 'unverified'}" if zh else f"     {'Unverified':<12}: {x['verify_info'] or 'unverified'}")
             elif not x["skipped"] and x["ok"]:
                 L.append("     服务端未提供权威摘要，仅完成大小校验" if zh
                          else "     No server digest available; size check only")

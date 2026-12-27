@@ -36,16 +36,26 @@ def _base_dir() -> str:
 
 
 def _profile_dir() -> str:
-    """登录态目录：优先放在程序同目录（与 exe 双击使用一致），不可写时回退用户目录。"""
+    """登录态目录：优先放在程序同目录（与 exe 双击使用一致），不可写时回退用户目录。
+
+    可写性探针使用本进程唯一的临时文件名并独占创建，只清理本次创建的文件。
+    """
     base = _base_dir()
+    probe = os.path.join(base, f".write_probe_{os.getpid()}_{int(time.time() * 1000)}")
+    created = False
     try:
         os.makedirs(base, exist_ok=True)
-        probe = os.path.join(base, ".write_probe")
-        with open(probe, "w", encoding="utf-8") as f:
+        with open(probe, "x", encoding="utf-8") as f:
+            created = True
             f.write("")
         os.remove(probe)
         return os.path.join(base, ".baidu_profile")
     except Exception:
+        if created:
+            try:
+                os.remove(probe)
+            except Exception:
+                pass
         return os.path.join(os.path.expanduser("~"), ".pan_direct_downloader", ".baidu_profile")
 
 
@@ -348,7 +358,15 @@ def launch_verify_wizard(timeout: float = 300, on_status=None,
     ws = None
     try:
         ws = _CDP(_wait_cdp(port, proc))
-        target = open_url or "https://pan.baidu.com/disk/main"
+        target = "https://pan.baidu.com/disk/main"
+        if open_url:
+            try:
+                host = url_guard.check_url(open_url)
+            except url_guard.BlockedURL as e:
+                return None, f"拒绝打开非官方验证地址：{str(e)[:120]}"
+            if host != "pan.baidu.com":
+                return None, f"拒绝打开非百度官方验证地址：{host}"
+            target = open_url
         try:
             ws.call("Target.createTarget", {"url": target})
         except Exception:

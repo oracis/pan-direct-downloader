@@ -4,6 +4,8 @@
 
 只允许夸克 / 百度官方 API 与其官方 CDN，以及本机回环地址（仅用于 Edge CDP 登录）。
 任何返回的非白名单直链或 30x 跳转目标都会被拒绝，避免跟随未知第三方域名。
+跨源跳转时自动剥离调用方显式传入的敏感请求头（Cookie / Authorization 等），
+避免凭据被带到其它官方主机。
 """
 
 from urllib.parse import urljoin, urlparse
@@ -26,6 +28,12 @@ ALLOWED_HOST_SUFFIXES = (".drive.quark.cn", ".pcs.baidu.com", ".baidupcs.com")
 
 MAX_REDIRECTS = 6
 _REDIRECT_CODES = frozenset((301, 302, 303, 307, 308))
+
+# 跨源跳转时会被剥离的敏感请求头（大小写不敏感）
+_SENSITIVE_LOWER = frozenset((
+    "cookie", "cookie2", "cookie2;", "authorization",
+    "proxy-authorization", "proxy-authorisation", "proxy-auth", "proxy-authority",
+))
 
 
 class BlockedURL(ValueError):
@@ -62,22 +70,65 @@ def check_url(url: str, *, allow_local: bool = False) -> str:
     return host
 
 
-def guarded_get(session, url: str, *, max_redirects: int = MAX_REDIRECTS,
-                allow_local: bool = False, **kwargs):
+def _same_origin(a: str, b: str) -> bool:
+    """两 URL 是否同源（协议 + 主机 + 端口）。"""
+    try:
+        pa, pb = urlparse(a), urlparse(b)
+        return (pa.scheme == pb.scheme and pa.hostname == pb.hostname
+                and (pa.port or 0) == (pb.port or 0))
+    except Exception:
+        return False
+
+
+def _stripped_headers(headers):
+    """返回剥掉敏感请求头的新 headers（不修改原对象）。"""
+    if not headers:
+        return headers
+    try:
+        out = {}
+        for k, v in headers.items():
+            if str(k).strip().lower() in _SENSITIVE_LOWER:
+                continue
+            out[k] = v
+        return out
+    except Exception:
+        return headers
+
+
+def guarded_request(session, method: str, url: str, *,
+                    max_redirects: int = MAX_REDIRECTS,
+                    allow_local: bool = False, **kwargs):
     """逐跳校验重定向目标，仅在白名单域名内跟随；返回最终 Response。
 
-    与 requests 的 allow_redirects=True 行为一致地保留请求头与 Cookie，
-    但在发起每一跳请求之前都校验目标 URL，绝不连接到未授权主机。
+    每跳在发起请求之前校验目标 URL；跨源跳转时剥离显式传入的敏感请求头
+    （Cookie / Authorization 等），Cookie 由带域限定的容器按目标主机自行匹配。
+    任何非白名单目标立即抛 BlockedURL，绝不连接到未授权主机。
     """
+    method = (method or "GET").upper()
     cur = url
     seen = set()
     kwargs["allow_redirects"] = False
+    sent = kwargs.get("headers")
+    first = ""
     for hop in range(max_redirects + 1):
         check_url(cur, allow_local=allow_local)
         if cur in seen:
             raise BlockedURL("检测到重定向循环")
         seen.add(cur)
-        r = session.get(cur, **kwargs)
+        if hop == 0:
+            first = cur
+            hop_headers = sent
+        elif _same_origin(first, cur):
+            hop_headers = sent
+        else:
+            hop_headers = _stripped_headers(sent)
+        call_kwargs = dict(kwargs)
+        if sent is not None:
+            call_kwargs["headers"] = hop_headers
+        if method == "GET":
+            r = session.get(cur, **call_kwargs)
+        else:
+            r = session.request(method, cur, **call_kwargs)
         if r.status_code not in _REDIRECT_CODES or not r.headers.get("Location"):
             return r
         if hop >= max_redirects:
@@ -87,3 +138,47 @@ def guarded_get(session, url: str, *, max_redirects: int = MAX_REDIRECTS,
         r.close()
         cur = nxt
     raise BlockedURL("重定向次数过多")
+
+
+def guarded_get(session, url: str, *, max_redirects: int = MAX_REDIRECTS,
+                allow_local: bool = False, **kwargs):
+    """guarded_request 的 GET 便捷入口（兼容旧调用）。"""
+    return guarded_request(session, "GET", url, max_redirects=max_redirects,
+                           allow_local=allow_local, **kwargs)
+
+
+def guarded_post(session, url: str, *, max_redirects: int = MAX_REDIRECTS,
+                 allow_local: bool = False, **kwargs):
+    """guarded_request 的 POST 便捷入口。"""
+    return guarded_request(session, "POST", url, max_redirects=max_redirects,
+                           allow_local=allow_local, **kwargs)
+
+
+def read_prefix(resp, limit: int = 400) -> str:
+    """流式读取响应正文的限长前缀，避免错误响应被整段读入内存。"""
+    out = []
+    got = 0
+    try:
+        for ch in resp.iter_content(1024):
+            if ch:
+                out.append(ch)
+                got += len(ch)
+                if got >= limit:
+                    break
+    except Exception:
+        pass
+    try:
+        if not out:
+            # 非流式响应（或测试桩）没有可迭代的分块时，才回退到 text，并只截取限长前缀
+            txt = getattr(resp, "text", "") or ""
+            return str(txt)[:limit]
+    except Exception:
+        pass
+    try:
+        data = b"".join(out)[:limit]
+    except Exception:
+        data = ""
+    try:
+        return data.decode("utf-8", "replace")
+    except Exception:
+        return ""

@@ -31,6 +31,7 @@ import sys
 import time
 from typing import Dict, List, Optional, Tuple
 from urllib.parse import quote, urlparse
+import crc64_utils
 import url_guard
 
 try:
@@ -301,28 +302,31 @@ class QuarkShare:
             mode = "wb"
             if resume and os.path.exists(part):
                 have = os.path.getsize(part)
-                if expect_size and have >= expect_size:
-                    os.replace(part, dest)
-                    return True
-                start = have
-                mode = "ab"
+                if have > 0:
+                    start = have
+                    mode = "ab"
             headers = {"Range": f"bytes={start}-"} if start > 0 else {}
             try:
                 with url_guard.guarded_get(dl, url, headers=headers,
                                            stream=True, timeout=TIMEOUT) as r:
-                    if r.status_code == 416:          # 服务端不支持续传
+                    if r.status_code == 416:          # 服务端不支持续传 / 区间已完成
                         with url_guard.guarded_get(dl, url, stream=True,
                                                    timeout=TIMEOUT) as r2:
                             r2.raise_for_status()
-                            return self._write_stream(r2, part, dest, 0, "wb", expect_size)
+                            dig = crc64_utils.digest_from_headers(r2.headers)
+                            return self._write_stream(r2, part, dest, 0, "wb",
+                                                      expect_size, dig)
                     r.raise_for_status()
-                    return self._write_stream(r, part, dest, start, mode, expect_size)
+                    dig = crc64_utils.digest_from_headers(r.headers)
+                    return self._write_stream(r, part, dest, start, mode,
+                                              expect_size, dig)
             except Exception as e:
                 self.log(f"    [!] 第 {attempt}/{MAX_RETRY} 次失败：{str(e)[:100]}")
                 time.sleep(1.0 * attempt)
         return False
 
-    def _write_stream(self, resp, part, dest, start, mode, expect_size) -> bool:
+    def _write_stream(self, resp, part, dest, start, mode, expect_size,
+                      digist=None) -> bool:
         with open(part, mode) as f:
             for chunk in resp.iter_content(CHUNK):
                 if chunk:
@@ -335,6 +339,18 @@ class QuarkShare:
             except OSError:
                 pass
             return False
+        ok, info = crc64_utils.verify_digest(part, digist)
+        if ok is False:
+            self.log(f"    [!] 校验失败：{info}，删除 {os.path.basename(part)} 重试")
+            try:
+                os.remove(part)
+            except OSError:
+                pass
+            return False
+        if ok is None:
+            self.log(f"    [?] 未验证：{info}")
+        elif info:
+            self.log(f"    [校验通过] {info}")
         os.replace(part, dest)
         return True
 

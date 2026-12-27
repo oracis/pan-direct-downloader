@@ -59,7 +59,9 @@ class BaiduShare:
         # 百度偶发返回错误的 gzip 头，强制 identity 避免解码失败
         self.session.headers.update({"User-Agent": UA, "Accept-Encoding": "identity"})
         if self.cookie_str:
-            self.session.cookies.update(parse_cookie(self.cookie_str))
+            # Cookie 按域限定在 .baidu.com，避免请求其它主机时被自动附带
+            for k, v in parse_cookie(self.cookie_str).items():
+                self.session.cookies.set(k, v, domain=".baidu.com", path="/", secure=True)
         self.share_uk = ""
         self.shareid = ""
         self.title = ""
@@ -71,7 +73,8 @@ class BaiduShare:
         if not self.cookie_str:
             return False, "未填写 Cookie"
         try:
-            r = self.session.get("https://pan.baidu.com/disk/main", timeout=TIMEOUT)
+            r = url_guard.guarded_get(self.session, "https://pan.baidu.com/disk/main",
+                                       timeout=TIMEOUT)
             m = re.search(r'"username"\s*:\s*"([^"]+)"', r.text)
             if m and m.group(1):
                 return True, m.group(1)
@@ -84,8 +87,8 @@ class BaiduShare:
     def _verify(self):
         """验证提取码并获取 BDCLND(sekey)。"""
         init_ref = f"https://pan.baidu.com/share/init?surl={self.surl}"
-        r = self.session.post(
-            VERIFY_URL,
+        r = url_guard.guarded_post(
+            self.session, VERIFY_URL,
             params={"surl": self.surl, "t": int(time.time() * 1000),
                     "channel": "chunlei", "web": 1, "clienttype": 0},
             data={"pwd": self.passcode, "vcode": ""},
@@ -98,7 +101,7 @@ class BaiduShare:
         self.sekey = urllib.parse.unquote(self.session.cookies.get("BDCLND", "") or "")
 
     def _load_page(self):
-        r = self.session.get(self.ref, timeout=TIMEOUT)
+        r = url_guard.guarded_get(self.session, self.ref, timeout=TIMEOUT)
         html = r.text
         m_uk = re.search(r'["\']share_uk["\']\s*:\s*["\']?(\d+)', html)
         m_id = re.search(r'["\']shareid["\']\s*:\s*["\']?(\d+)', html)
@@ -124,8 +127,8 @@ class BaiduShare:
             return None
 
     def _list_dir(self, srv_path: str):
-        r = self.session.get(
-            LIST_URL,
+        r = url_guard.guarded_get(
+            self.session, LIST_URL,
             params={"uk": self.share_uk, "shareid": self.shareid,
                     "dir": srv_path, "channel": "chunlei", "web": 1,
                     "clienttype": 0, "t": int(time.time() * 1000)},
@@ -173,8 +176,8 @@ class BaiduShare:
             self._load_page()
         last_err = ""
         for attempt in range(1, retries + 1):
-            tpl = self.session.get(
-                TPL_URL,
+            tpl = url_guard.guarded_get(
+                self.session, TPL_URL,
                 params={"fields": "sign,timestamp", "channel": "chunlei",
                         "web": 1, "app_id": 250528, "clienttype": 0,
                         "surl": "1" + self.surl},
@@ -194,8 +197,8 @@ class BaiduShare:
                     form["extra"] = json.dumps({"sekey": self.sekey})
                 form.update({"timestamp": data["timestamp"], "uk": self.share_uk,
                              "primaryid": self.shareid, "fid_list": json.dumps([str(fid)])})
-                r = self.session.post(
-                    DOWNLOAD_URL,
+                r = url_guard.guarded_post(
+                    self.session, DOWNLOAD_URL,
                     params={"channel": "chunlei", "web": 1, "app_id": 250528,
                             "sign": data["sign"], "timestamp": data["timestamp"]},
                     data=form,

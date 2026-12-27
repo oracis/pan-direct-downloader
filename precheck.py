@@ -125,7 +125,7 @@ def run_precheck(share, picked, out_dir, max_workers=8, limit_kb=0,
                                    stream=True, timeout=(10, probe_timeout)) as r:
             res["status_code"] = r.status_code
             if r.status_code >= 400:
-                res["risk_state"], res["risk_msg"] = _risk_from_http(r.status_code, r.text[:400])
+                res["risk_state"], res["risk_msg"] = _risk_from_http(r.status_code, url_guard.read_prefix(r, 400))
                 res["verdict"] = "block"
                 res["recommend_workers"] = 1 if res["risk_state"] == "captcha" else min(2, cap)
                 return res
