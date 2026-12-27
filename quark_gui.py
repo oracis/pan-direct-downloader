@@ -150,7 +150,63 @@ class App:
         self.mode = task.get("mode") or ("baidu" if "pan.baidu.com" in task["url"] else "quark")
         self._set_info("status_restoring")
         self._log(self.t("msg_restore_ready"))
-        self.on_list()
+        self.on_list(is_restore=True)
+
+    def on_restore_snapshot(self):
+        """一键恢复未完成任务快照：回填链接 / 目录 / 勾选，列目录后自动续传。"""
+        if self.busy:
+            messagebox.showwarning(self.t("dlg_tip"), self.t("msg_restore_busy"))
+            return
+        tasks = _pending_tasks()
+        if not tasks:
+            messagebox.showinfo(self.t("dlg_restore_title"), self.t("msg_restore_none"))
+            self._log(self.t("msg_restore_none"))
+            return
+        task = tasks[0] if len(tasks) == 1 else self._pick_restore_task(tasks)
+        if task:
+            self._start_restore(task)
+
+    def _pick_restore_task(self, tasks):
+        """存在多个未完成快照时，弹出列表让用户选择其中一个。"""
+        win = tk.Toplevel(self.root)
+        win.title(self.t("dlg_restore_pick"))
+        win.transient(self.root)
+        win.grab_set()
+        win.configure(bg=BG)
+        ttk.Label(win, text=self.t("msg_restore_pick_desc", count=len(tasks)),
+                  background=BG, foreground=TEXT).pack(anchor="w", padx=14, pady=(12, 6))
+        lb = tk.Listbox(win, width=80, height=min(10, len(tasks) + 1),
+                        bg="#ffffff", fg=TEXT, relief="flat", font=(self.tr.ui_font, 9))
+        lb.pack(padx=14, pady=(0, 10), fill=tk.BOTH, expand=True)
+        for task in tasks:
+            mode = "Quark" if task.get("mode") == "quark" else "Baidu"
+            title = (task.get("title") or task["url"])[:48]
+            lb.insert(tk.END, self.t("restore_item", mode=mode, title=title,
+                                     count=len(task.get("checked") or [])))
+        lb.selection_set(0)
+        chosen = {"task": None}
+
+        def confirm():
+            idx = lb.curselection()
+            if idx:
+                chosen["task"] = tasks[idx[0]]
+            win.destroy()
+
+        def close():
+            win.destroy()
+
+        btns = ttk.Frame(win, style="TFrame")
+        btns.pack(fill=tk.X, padx=14, pady=(0, 12))
+        ttk.Button(btns, text=self.t("dlg_ok"), style="Accent.TButton", command=confirm).pack(side=tk.RIGHT)
+        ttk.Button(btns, text=self.t("cancel"), command=close).pack(side=tk.RIGHT, padx=(0, 8))
+        lb.bind("<Double-1>", lambda _e: confirm())
+        win.bind("<Escape>", lambda _e: close())
+        win.update_idletasks()
+        x = self.root.winfo_x() + (self.root.winfo_width() - win.winfo_width()) // 2
+        y = self.root.winfo_y() + (self.root.winfo_height() - win.winfo_height()) // 2
+        win.geometry(f"+{max(0, x)}+{max(0, y)}")
+        self.root.wait_window(win)
+        return chosen["task"]
 
     def _save_current_task(self, picked, out):
         url = self.url_var.get().strip()
@@ -229,6 +285,9 @@ class App:
         self.url_entry.pack(side=tk.LEFT, fill=tk.X, expand=True, ipady=3)
         self.btn_list = ttk.Button(row, text=self.t("list_files"), style="Accent.TButton", command=self.on_list)
         self.btn_list.pack(side=tk.LEFT, padx=(8, 0))
+        self.btn_restore = ttk.Button(row, text=self.t("btn_restore_snapshot"),
+                                      command=self.on_restore_snapshot)
+        self.btn_restore.pack(side=tk.LEFT, padx=(8, 0))
         self.url_entry.bind("<Return>", lambda e: self.on_list())
         ttk.Label(c1, text=self.t("link_example"),
                   style="CardSub.TLabel").pack(anchor="w", pady=(3, 0))
@@ -312,6 +371,17 @@ class App:
         vsb.pack(side=tk.RIGHT, fill=tk.Y)
         self.tree.bind("<Button-1>", self.on_tree_click)
         self.tree.bind("<Double-1>", self.on_tree_click)
+        self._refresh_restore_btn()
+
+    def _refresh_restore_btn(self):
+        """按钮上显示当前未完成快照数量，方便一眼看到可恢复的任务。"""
+        if not hasattr(self, "btn_restore"):
+            return
+        n = len(_pending_tasks())
+        text = self.t("btn_restore_snapshot")
+        if n:
+            text += f" ({n})"
+        self.btn_restore.configure(text=text)
 
     # ------------------------------------------------------------ 语言切换
     def on_lang_change(self, _event=None):
@@ -426,7 +496,11 @@ class App:
         self.root.after(80, self._poll)
 
     # ------------------------------------------------------------ 列表操作
-    def on_list(self):
+    def on_list(self, is_restore=False):
+        if not is_restore:
+            # 手动列目录不沿用快照勾选，避免恢复残留导致误自动下载
+            self._restore_checked = None
+            self._restore_out_dir = None
         if self.busy:
             return
         url = self.url_var.get().strip()
@@ -606,6 +680,7 @@ class App:
     def _set_busy(self, busy: bool):
         self.busy = busy
         self.btn_list.configure(state="disabled" if busy else "normal")
+        self.btn_restore.configure(state="disabled" if busy else "normal")
         self.btn_download.configure(state="disabled" if busy else "normal")
         self.btn_cancel.configure(state="normal" if busy else "disabled")
 
@@ -1035,6 +1110,7 @@ class App:
                     t["checked"] = failed
                     t["updated_at"] = int(time.time())
         _save_tasks(tasks)
+        self._refresh_restore_btn()
         msg = self.t("msg_download_done", ok=ok, fail=fail, skip=skip, out=out_root)
         self._info_key = None
         self.info_var.set(msg)
