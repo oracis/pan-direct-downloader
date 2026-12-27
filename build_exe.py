@@ -1,0 +1,23 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""把 quark_gui.py 打包成单文件 exe：双击即用，无需 Python 或 bat。"""
+
+import os
+import subprocess
+import sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+CMD = [
+    sys.executable, "-m", "PyInstaller",
+    "--onefile", "--noconsole", "--clean",
+    "--name", "网盘直链下载器",
+    "--collect-all", "playwright",
+    "--hidden-import", "requests",
+    "--distpath", HERE,
+    "--workpath", os.path.join(HERE, "_build"),
+    "--specpath", os.path.join(HERE, "_build"),
+    os.path.join(HERE, "quark_gui.py"),
+]
+
+if __name__ == "__main__":
+    raise SystemExit(subprocess.call(CMD, cwd=HERE))

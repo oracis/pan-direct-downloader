@@ -1,0 +1,27 @@
+# 百度登录态（含账号凭据，绝不入库）
+.baidu_profile/
+
+# 下载产物
+downloads/
+
+# 第三方扩展与用户脚本备份（非本项目源码）
+tampermonkey-ext/
+tampermonkey-beta-ext/
+FerryLink.user.js
+
+# Python 缓存
+__pycache__/
+*.py[cod]
+
+# WorkBuddy 项目数据
+.workbuddy/
+
+# PyInstaller 构建产物（exe 通过 GitHub Release 分发）
+_build/
+dist/
+*.spec
+*.exe
+
+# 旧 bat 启动器（已改为直接双击 exe）
+quark_dl.bat
+quark_gui.bat
