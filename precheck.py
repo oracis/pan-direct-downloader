@@ -15,6 +15,7 @@ import requests
 import baidu_dl
 import quark_dl
 from share_utils import free_space, remaining_bytes
+import url_guard
 
 CHUNK = 65536
 PROBE_BYTES = 256 * 1024
@@ -104,6 +105,11 @@ def run_precheck(share, picked, out_dir, max_workers=8, limit_kb=0,
             res["recommend_workers"] = min(2, cap)
             return res
         res["direct_ok"] = True
+    except url_guard.BlockedURL as e:
+        res["risk_state"], res["risk_msg"] = "fail", str(e)[:140]
+        res["verdict"] = "block"
+        res["recommend_workers"] = 1
+        return res
     except Exception as e:
         res["risk_state"], res["risk_msg"] = _risk_from_message(e)
         res["verdict"] = "block"
@@ -115,7 +121,8 @@ def run_precheck(share, picked, out_dir, max_workers=8, limit_kb=0,
     headers = {"Range": f"bytes=0-{end}"} if end > 0 else {}
     t0 = time.monotonic()
     try:
-        with session.get(url, headers=headers, stream=True, timeout=(10, probe_timeout)) as r:
+        with url_guard.guarded_get(session, url, headers=headers,
+                                   stream=True, timeout=(10, probe_timeout)) as r:
             res["status_code"] = r.status_code
             if r.status_code >= 400:
                 res["risk_state"], res["risk_msg"] = _risk_from_http(r.status_code, r.text[:400])
@@ -137,6 +144,11 @@ def run_precheck(share, picked, out_dir, max_workers=8, limit_kb=0,
             elapsed = max(0.001, time.monotonic() - t0)
             res["probe_bytes"] = got
             res["speed_bps"] = got / elapsed
+    except url_guard.BlockedURL as e:
+        res["risk_state"], res["risk_msg"] = "fail", str(e)[:140]
+        res["verdict"] = "block"
+        res["recommend_workers"] = 1
+        return res
     except Exception as e:
         res["risk_state"], res["risk_msg"] = "fail", str(e)[:140]
         res["verdict"] = "block"

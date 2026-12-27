@@ -55,6 +55,7 @@ def main(argv=None):
         "--hidden-import", "variant",
         "--hidden-import", "precheck",
         "--hidden-import", "verify_report",
+        "--hidden-import", "url_guard",
         "--exclude-module", "cryptography",
         "--exclude-module", "setuptools",
         "--exclude-module", "wheel",

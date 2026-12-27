@@ -7,6 +7,7 @@ import re
 import time
 import urllib.parse
 import requests
+import url_guard
 
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
@@ -203,7 +204,11 @@ class BaiduShare:
                 )
                 d = r.json()
                 if d.get("errno") == 0 and isinstance(d.get("list"), list) and d["list"]:
-                    return d["list"][0].get("dlink", "")
+                    dlink = d["list"][0].get("dlink", "")
+                    if dlink:
+                        url_guard.check_url(dlink)
+                        return dlink
+                    return ""
                 code = d.get("errno")
                 last_err = f"errno={code}：{d.get('show_msg') or d.get('errmsg') or ''}"
                 if code == 118:

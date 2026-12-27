@@ -31,6 +31,7 @@ import sys
 import time
 from typing import Dict, List, Optional, Tuple
 from urllib.parse import quote, urlparse
+import url_guard
 
 try:
     import requests
@@ -275,8 +276,13 @@ class QuarkShare:
         self._ensure_stoken()
         url = self._rich_preview(fid, fid_token)
         if url:
+            url_guard.check_url(url)
             return url
-        return self._video_preview(fid, fid_token)
+        video = self._video_preview(fid, fid_token)
+        if video:
+            url_guard.check_url(video)
+            return video
+        return None
 
     # ---- 下载 ----
     def download(self, url: str, dest: str, expect_size: int = 0,
@@ -302,9 +308,11 @@ class QuarkShare:
                 mode = "ab"
             headers = {"Range": f"bytes={start}-"} if start > 0 else {}
             try:
-                with dl.get(url, headers=headers, stream=True, timeout=TIMEOUT) as r:
+                with url_guard.guarded_get(dl, url, headers=headers,
+                                           stream=True, timeout=TIMEOUT) as r:
                     if r.status_code == 416:          # 服务端不支持续传
-                        with dl.get(url, stream=True, timeout=TIMEOUT) as r2:
+                        with url_guard.guarded_get(dl, url, stream=True,
+                                                   timeout=TIMEOUT) as r2:
                             r2.raise_for_status()
                             return self._write_stream(r2, part, dest, 0, "wb", expect_size)
                     r.raise_for_status()

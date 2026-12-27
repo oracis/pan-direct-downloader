@@ -25,6 +25,7 @@ from crc64_utils import digest_from_headers, verify_digest
 from notify_utils import SleepGuard, show_toast
 from precheck import run_precheck
 from verify_report import ReportRecorder
+import url_guard
 import variant
 from variant import ENABLE_PRECHECK, ENABLE_REPORT, ENABLE_HEAL, VARIANT_TAG
 
@@ -1208,6 +1209,11 @@ class App:
             # 每轮重新取直链，解决百度/夸克直链过期问题
             try:
                 url = qs.get_direct_url(entry["fid"], entry["tok"])
+            except url_guard.BlockedURL as ex:
+                msg = self.t("reason_blocked_host", msg=str(ex)[:120])
+                self._post("log", self.t("msg_stop_direct", msg=msg))
+                self._post("status", self.t("status_blocked_host", msg=msg))
+                return False
             except Exception as ex:
                 msg = str(ex)
                 if any(k in msg for k in ("errno=-20", "验证码", "CAPTCHA")):
@@ -1240,8 +1246,12 @@ class App:
                     return True
                 have = os.path.getsize(part) if os.path.exists(part) else 0
                 if fatal:
-                    self._post("log", self.t("msg_refused_direct", reason=reason))
-                    self._post("status", self.t("status_refused_direct", reason=reason))
+                    if reason.startswith(self.t("reason_blocked_host", msg="")):
+                        self._post("log", self.t("msg_stop_direct", msg=reason))
+                        self._post("status", self.t("status_blocked_host", msg=reason))
+                    else:
+                        self._post("log", self.t("msg_refused_direct", reason=reason))
+                        self._post("status", self.t("status_refused_direct", reason=reason))
                     return False
                 if isinstance(qs, baidu_dl.BaiduShare) and reason and any(
                         k in reason for k in ("118", "403", "违规")):
@@ -1251,13 +1261,15 @@ class App:
                 start = have
                 headers = {"Range": f"bytes={start}-"} if start > 0 else {}
                 try:
-                    with dl.get(url, headers=headers, stream=True, timeout=(15, 90)) as r:
+                    with url_guard.guarded_get(dl, url, headers=headers,
+                                               stream=True, timeout=(15, 90)) as r:
                         if digest[0] is None:
                             digest[0] = digest_from_headers(r.headers)
                         if r.status_code == 416:
                             if expect_size and have >= expect_size:
                                 return self._finalize_part(part, dest, digest, record)
-                            with dl.get(url, stream=True, timeout=(15, 90)) as r2:
+                            with url_guard.guarded_get(dl, url, stream=True,
+                                                       timeout=(15, 90)) as r2:
                                 r2.raise_for_status()
                                 if digest[0] is None:
                                     digest[0] = digest_from_headers(r2.headers)
@@ -1294,6 +1306,11 @@ class App:
                                 self._on_baidu_progress(qs, full=True, max_workers=max_workers)
                                 return True
                             reason = self.t("reason_stream_end")
+                except url_guard.BlockedURL as e:
+                    msg = self.t("reason_blocked_host", msg=str(e)[:120])
+                    self._post("log", self.t("msg_stop_direct", msg=msg))
+                    self._post("status", self.t("status_blocked_host", msg=msg))
+                    return False
                 except Exception as e:
                     reason = str(e)[:120]
 
@@ -1487,8 +1504,8 @@ class App:
             try:
                 if abort.is_set() or self.cancel.is_set():
                     return
-                with ss.get(url, headers={"Range": f"bytes={st}-{en}"},
-                            stream=True, timeout=(15, 90)) as r:
+                with url_guard.guarded_get(ss, url, headers={"Range": f"bytes={st}-{en}"},
+                                           stream=True, timeout=(15, 90)) as r:
                     if r.status_code == 403:
                         body = r.text[:400]
                         m = re.search(r'error_code["\']?\s*[:=]\s*["\']?(\d+)', body)
@@ -1518,6 +1535,9 @@ class App:
                                 with lock:
                                     written[0] += len(ch)
                                     progress_cb(min(expect_size, have + written[0]))
+            except url_guard.BlockedURL as e:
+                fatal[0] = self.t("reason_blocked_host", msg=str(e)[:120])
+                abort.set()
             except Fatal as e:
                 fatal[0] = str(e)
                 abort.set()

@@ -20,6 +20,7 @@ import requests
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import baidu_dl
+import url_guard
 
 LOGIN_URL = "https://pan.baidu.com/disk/main"
 BAIDU_DOMAINS = ["https://pan.baidu.com", "https://passport.baidu.com", "https://.baidu.com"]
@@ -80,6 +81,7 @@ class _CDP:
     """最小 WebSocket / CDP 客户端（仅用标准库），与系统 Edge 通信。"""
 
     def __init__(self, url: str, timeout: float = 10):
+        url_guard.check_url(url, allow_local=True)
         u = urllib.parse.urlparse(url)
         self.sock = socket.create_connection((u.hostname, u.port), timeout=timeout)
         key = base64.b64encode(os.urandom(16)).decode()
@@ -193,10 +195,11 @@ def _wait_cdp(port: int, proc, timeout: float = 20) -> str:
         if proc.poll() is not None:
             raise RuntimeError("Edge 已退出")
         try:
-            r = requests.get(f"http://127.0.0.1:{port}/json/version", timeout=1)
+            r = requests.get(f"http://127.0.0.1:{port}/json/version", timeout=1,
+                             allow_redirects=False)
             if r.ok:
                 url = r.json().get("webSocketDebuggerUrl")
-                if url:
+                if url and url_guard.check_url(url, allow_local=True) == "127.0.0.1":
                     return url
         except Exception:
             pass
@@ -276,7 +279,8 @@ def launch_login(timeout: float = 300, on_status=None) -> tuple:
                 return None, "已关闭登录窗口，未取得登录态"
             try:
                 cookies = _read_baidu_cookies(ws)
-                pages = requests.get(f"http://127.0.0.1:{port}/json/list", timeout=2).json()
+                pages = requests.get(f"http://127.0.0.1:{port}/json/list", timeout=2,
+                                     allow_redirects=False).json()
                 has_page = any(p.get("type") == "page" for p in pages)
             except Exception as e:
                 closed_streak += 1
@@ -287,7 +291,8 @@ def launch_login(timeout: float = 300, on_status=None) -> tuple:
             if not has_page:
                 time.sleep(1.0)
                 try:
-                    pages = requests.get(f"http://127.0.0.1:{port}/json/list", timeout=2).json()
+                    pages = requests.get(f"http://127.0.0.1:{port}/json/list", timeout=2,
+                                     allow_redirects=False).json()
                     has_page = any(p.get("type") == "page" for p in pages)
                 except Exception:
                     has_page = False
