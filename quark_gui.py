@@ -20,6 +20,7 @@ import baidu_dl
 import baidu_login
 from quark_dl import QuarkShare, GUEST_UA, human_size, safe_name
 from i18n import Translator, LANGUAGES, save_lang, normalize_lang
+from share_utils import normalize_share_text, free_space, remaining_bytes
 
 # ---------------------------------------------------------------- 配色
 BG = "#f4f6fa"
@@ -97,6 +98,9 @@ class App:
         self.share = None
         self.mode = "quark"
         self.busy = False
+        self._paused = False
+        self._pause_requested = False
+        self._pause_ctx = None
         self.cancel = threading.Event()
         self.logged_user = ""
         self._info_key = "initial_info"
@@ -289,6 +293,7 @@ class App:
                                       command=self.on_restore_snapshot)
         self.btn_restore.pack(side=tk.LEFT, padx=(8, 0))
         self.url_entry.bind("<Return>", lambda e: self.on_list())
+        self.url_entry.bind("<<Paste>>", self._on_url_paste)
         ttk.Label(c1, text=self.t("link_example"),
                   style="CardSub.TLabel").pack(anchor="w", pady=(3, 0))
 
@@ -319,6 +324,8 @@ class App:
         ttk.Button(row, text=self.t("browse"), command=self.on_browse).pack(side=tk.LEFT, padx=(0, 10))
         self.btn_download = ttk.Button(row, text=self.t("start_download"), style="Accent.TButton", command=self.on_download)
         self.btn_download.pack(side=tk.LEFT)
+        self.btn_pause = ttk.Button(row, text=self.t("pause"), command=self.on_pause_toggle, state="disabled")
+        self.btn_pause.pack(side=tk.LEFT, padx=(6, 0))
         self.btn_cancel = ttk.Button(row, text=self.t("cancel"), command=self.on_cancel, state="disabled")
         self.btn_cancel.pack(side=tk.LEFT, padx=(6, 0))
 
@@ -346,6 +353,8 @@ class App:
         bar.pack(fill=tk.X, pady=(0, 8))
         ttk.Label(bar, text=self.t("file_list"), style="TLabel").pack(side=tk.LEFT)
         ttk.Label(bar, textvariable=self.stat_var, style="CardSub.TLabel").pack(side=tk.LEFT, padx=12)
+        self.btn_export = ttk.Button(bar, text=self.t("btn_export"), command=self.on_export)
+        self.btn_export.pack(side=tk.LEFT, padx=(0, 12))
         ttk.Button(bar, text=self.t("select_all"), command=lambda: self.on_select_all(True)).pack(side=tk.RIGHT, padx=(5, 0))
         ttk.Button(bar, text=self.t("select_none"), command=lambda: self.on_select_all(False)).pack(side=tk.RIGHT, padx=5)
         self.filter_entry = ttk.Entry(bar, textvariable=self.filter_var, width=18)
@@ -406,7 +415,7 @@ class App:
         self.root.title(self.t("app_title"))
         self._style()
         self._build(initial_log="\n".join(self.tr.backend(line) for line in old_log.splitlines()))
-        self._set_busy(self.busy)
+        self._set_busy(self.busy, self._paused)
         self._refresh_tree()
         if key:
             self.info_var.set(self.t(key, **args))
@@ -489,6 +498,10 @@ class App:
                         self.login_state_var.set(self.t("logged_in_as", name=name))
                         self._set_info("msg_autofill_info", name=name)
                         self._log(self.t("msg_autofill_log", name=name))
+                elif kind == "paused":
+                    self._on_paused(*args)
+                elif kind == "export_ready":
+                    self._show_export_dialog(*args)
                 elif kind == "done":
                     self._finish(*args)
         except queue.Empty:
@@ -496,6 +509,21 @@ class App:
         self.root.after(80, self._poll)
 
     # ------------------------------------------------------------ 列表操作
+    def _on_url_paste(self, _event=None):
+        """粘贴后自动识别链接与提取码，下一帧回填。"""
+        self.root.after(20, self._normalize_url_input)
+        return None
+
+    def _normalize_url_input(self):
+        """把「链接 + 提取码」整段文本整理成带 ?pwd= 的标准分享链接。"""
+        raw = self.url_var.get()
+        url, pwd = normalize_share_text(raw)
+        if not url or url == raw.strip():
+            return False
+        self.url_var.set(url)
+        self._log(self.t("log_pwd_extracted", pwd=pwd) if pwd else self.t("log_url_extracted"))
+        return True
+
     def on_list(self, is_restore=False):
         if not is_restore:
             # 手动列目录不沿用快照勾选，避免恢复残留导致误自动下载
@@ -503,6 +531,7 @@ class App:
             self._restore_out_dir = None
         if self.busy:
             return
+        self._normalize_url_input()
         url = self.url_var.get().strip()
         if not url:
             messagebox.showwarning(self.t("dlg_tip"), self.t("msg_paste_url"))
@@ -677,16 +706,82 @@ class App:
             self.out_dir.set(d)
 
     # ------------------------------------------------------------ 下载
-    def _set_busy(self, busy: bool):
+    def _set_busy(self, busy: bool, paused: bool = False):
         self.busy = busy
+        self._paused = bool(busy and paused)
         self.btn_list.configure(state="disabled" if busy else "normal")
         self.btn_restore.configure(state="disabled" if busy else "normal")
+        self.btn_export.configure(state="disabled" if busy else "normal")
         self.btn_download.configure(state="disabled" if busy else "normal")
+        self.btn_pause.configure(state="normal" if busy else "disabled",
+                                 text=self.t("resume") if self._paused else self.t("pause"))
         self.btn_cancel.configure(state="normal" if busy else "disabled")
 
+    def on_pause_toggle(self):
+        """暂停保留 .part 断点；再点一次则「继续」从断点接着下。"""
+        if not self.busy:
+            return
+        if self._paused:
+            self._resume_paused()
+        else:
+            self._pause_requested = True
+            self.cancel.set()
+            self._set_info("msg_pausing")
+
+    def _resume_paused(self):
+        ctx = self._pause_ctx
+        if not ctx:
+            self._set_busy(False)
+            return
+        picked = ctx["picked"]
+        out = ctx["out_dir"]
+        remain = [e for e in picked if not (
+            os.path.exists(os.path.join(out, *[safe_name(p) for p in e["path"].split("/")]))
+            and os.path.getsize(os.path.join(out, *[safe_name(p) for p in e["path"].split("/")])) == e["size"])]
+        if not remain:
+            self._pause_ctx = None
+            self._set_busy(False)
+            self._finish(0, 0, len(picked), out, [], out)
+            return
+        self.share = ctx["share"]
+        self.url_var.set(ctx["url"])
+        self.out_dir.set(out)
+        self.mode = ctx["mode"]
+        if ctx.get("cookie") and not self.cookie_var.get().strip():
+            self.cookie_var.set(ctx["cookie"])
+        self._pause_requested = False
+        self.cancel.clear()
+        self._set_busy(True, paused=False)
+        self.prog["value"] = 0
+        self._set_info("msg_resuming")
+        self._log(self.t("msg_resume_download", count=len(remain)))
+        threading.Thread(target=self._worker_download, args=(
+            remain, out, self.auto_retry_var.get(), self.parallel_var.get()), daemon=True).start()
+
     def on_cancel(self):
+        self._pause_requested = False
         self.cancel.set()
-        self._set_info("msg_cancelling")
+        if self._paused:
+            # 已暂停状态下取消：释放界面，保留未完成快照供下次恢复
+            self._pause_ctx = None
+            self._set_busy(False)
+            self._set_info("msg_cancelled")
+            self._log(self.t("log_cancelled"))
+            self._refresh_restore_btn()
+        else:
+            self._set_info("msg_cancelling")
+
+    def _check_free_space(self, picked, out) -> bool:
+        need = remaining_bytes(picked, os.path.abspath(out))
+        if need <= 0:
+            return True
+        free = free_space(out)
+        if free < need:
+            msg = self.t("msg_disk_low", need=human_size(need), free=human_size(free))
+            self._log("[!] " + msg)
+            messagebox.showwarning(self.t("dlg_disk_low"), msg)
+            return False
+        return True
 
     def on_download(self):
         if self.busy:
@@ -710,14 +805,24 @@ class App:
         if not out:
             messagebox.showwarning(self.t("dlg_tip"), self.t("msg_choose_dir"))
             return
+        if not self._check_free_space(picked, out):
+            return
+        out_abs = os.path.abspath(out)
         self.cancel.clear()
-        self._save_current_task(picked, os.path.abspath(out))
-        self._set_busy(True)
+        self._pause_requested = False
+        self._pause_ctx = {
+            "picked": picked, "out_dir": out_abs, "share": self.share,
+            "url": self.url_var.get().strip(), "mode": self.mode,
+            "cookie": self.cookie_var.get().strip(),
+        }
+        self._save_current_task(picked, out_abs)
+        self._set_busy(True, paused=False)
         self.prog["value"] = 0
         self._log(self.t("msg_start_download", count=len(picked), out=out))
-        threading.Thread(target=self._worker_download, args=(picked, out), daemon=True).start()
+        threading.Thread(target=self._worker_download, args=(
+            picked, out_abs, self.auto_retry_var.get(), self.parallel_var.get()), daemon=True).start()
 
-    def _worker_download(self, picked, out_root):
+    def _worker_download(self, picked, out_root, auto_retry=True, parallel=True):
         qs = self.share
         out_root = os.path.abspath(out_root)
         total_bytes = sum(e["size"] for e in picked)
@@ -772,8 +877,7 @@ class App:
                 self._post("progress", pct, label)
 
             success = self._download_auto(qs, e, dest, e["size"], on_progress,
-                                          auto_retry=self.auto_retry_var.get(),
-                                          parallel=self.parallel_var.get())
+                                          auto_retry=auto_retry, parallel=parallel)
             if success:
                 done_map[e["fid"]] = dest
                 ok += 1
@@ -784,7 +888,10 @@ class App:
                 failed.append(rel)
                 self._post("log", self.t("log_fail_file"))
 
-        self._post("done", ok, fail, skip, out_root, failed, out_root)
+        if self._pause_requested:
+            self._post("paused", ok, fail, skip, out_root, failed, out_root)
+        else:
+            self._post("done", ok, fail, skip, out_root, failed, out_root)
 
     @staticmethod
     def _find_dup(done_map, entry, dest):
@@ -1091,7 +1198,161 @@ class App:
         os.replace(part, dest)
         return True
 
+    # ------------------------------------------------------------ 导出直链 / 命令
+    @staticmethod
+    def _q(s):
+        return '"' + str(s).replace('"', '\\"') + '"'
+
+    def _export_headers(self):
+        """导出命令所需的请求头（百度登录态必须携带 Cookie / Referer）。"""
+        if isinstance(self.share, baidu_dl.BaiduShare):
+            return [
+                ("User-Agent", baidu_dl.UA),
+                ("Referer", getattr(self.share, "ref", "")),
+                ("Cookie", self.cookie_var.get().strip()),
+            ]
+        return [("User-Agent", GUEST_UA)]
+
+    def _format_export(self, pairs, fmt):
+        headers = [(k, v) for k, v in self._export_headers() if v]
+        lines = []
+        for path, url in pairs:
+            name = os.path.basename(path)
+            if fmt == "urls":
+                lines.append(f"# {path}")
+                lines.append(url)
+            elif fmt in ("aria2", "aria2c"):
+                parts = ["aria2c", "-c", "-x8", "-s8", f"--out={self._q(name)}"]
+                for k, v in headers:
+                    parts.append(f'--header={self._q(k + ": " + v)}')
+                parts.append(self._q(url))
+                lines.append(" ".join(parts))
+            else:
+                parts = ["curl", "-L", "-C", "-", "-o", self._q(name)]
+                for k, v in headers:
+                    parts.extend(["-H", self._q(k + ": " + v)])
+                parts.append(self._q(url))
+                lines.append(" ".join(parts))
+        return "\n".join(lines) + "\n"
+
+    def on_export(self):
+        if self.busy:
+            return
+        if not self.share:
+            messagebox.showwarning(self.t("dlg_tip"), self.t("msg_list_first"))
+            return
+        picked = [e for e in self.entries if not e["is_dir"] and e["path"] in self.checked]
+        if not picked:
+            messagebox.showwarning(self.t("dlg_tip"), self.t("msg_pick_one"))
+            return
+        self._set_info("status_exporting")
+        self._log(self.t("log_export_start", count=len(picked)))
+        threading.Thread(target=self._worker_export, args=(picked,), daemon=True).start()
+
+    def _worker_export(self, picked):
+        pairs, errs = [], []
+        for e in picked:
+            try:
+                url = self.share.get_direct_url(e["fid"], e["tok"])
+                pairs.append((e["path"], url))
+            except Exception as ex:
+                errs.append(f"{e['path']}: {str(ex)[:100]}")
+        self._post("export_ready", pairs, errs)
+
+    def _show_export_dialog(self, pairs, errs):
+        if not pairs:
+            err = "; ".join(errs)[:220]
+            self._set_info("msg_export_failed", err=err)
+            messagebox.showerror(self.t("dlg_export_failed"),
+                                 self.t("msg_export_failed", err=err))
+            return
+        self._set_info("msg_export_done", count=len(pairs))
+        self._log(self.t("msg_export_done", count=len(pairs)))
+        if errs:
+            self._log("[!] " + "; ".join(errs)[:220])
+
+        win = tk.Toplevel(self.root)
+        win.title(self.t("dlg_export_title"))
+        win.transient(self.root)
+        win.grab_set()
+        win.configure(bg=BG)
+        win.geometry("760x440")
+        F = self.tr.ui_font
+
+        top = ttk.Frame(win, style="Card.TFrame")
+        top.pack(fill=tk.X, padx=12, pady=(12, 6))
+        ttk.Label(top, text=self.t("export_format"), style="TLabel").pack(side=tk.LEFT)
+        fmt_var = tk.StringVar(value=self.t("export_fmt_urls"))
+        fmts = [self.t("export_fmt_urls"), self.t("export_fmt_aria2"), self.t("export_fmt_curl")]
+        combo = ttk.Combobox(top, textvariable=fmt_var, values=fmts, state="readonly", width=26)
+        combo.pack(side=tk.LEFT, padx=(4, 0))
+
+        box = tk.Text(win, height=14, bg="#fafbfc", fg=TEXT, relief="flat",
+                      font=("Consolas", 9), wrap="none")
+        box.pack(fill=tk.BOTH, expand=True, padx=12, pady=(0, 6))
+
+        def refresh():
+            label = fmt_var.get()
+            fmt = ("urls" if label == fmts[0] else "aria2" if label == fmts[1] else "curl")
+            box.delete("1.0", tk.END)
+            box.insert("1.0", self._format_export(pairs, fmt))
+        combo.bind("<<ComboboxSelected>>", lambda _e: refresh())
+        refresh()
+
+        ttk.Label(win, text=self.t("msg_export_warn"), style="CardSub.TLabel",
+                  wraplength=730, justify=tk.LEFT).pack(anchor="w", padx=12, pady=(0, 6))
+
+        btns = ttk.Frame(win, style="TFrame")
+        btns.pack(fill=tk.X, padx=12, pady=(0, 12))
+
+        def copy():
+            self.root.clipboard_clear()
+            self.root.clipboard_append(box.get("1.0", tk.END).rstrip("\n"))
+            self._log(self.t("msg_export_copied"))
+
+        def save():
+            path = filedialog.asksaveasfilename(
+                parent=win, title=self.t("dlg_export_title"),
+                defaultextension=".txt", filetypes=[("Text", "*.txt"), ("All", "*.*")])
+            if path:
+                with open(path, "w", encoding="utf-8") as f:
+                    f.write(box.get("1.0", tk.END))
+                self._log(self.t("msg_export_saved", path=path))
+
+        ttk.Button(btns, text=self.t("btn_save"), command=save).pack(side=tk.LEFT)
+        ttk.Button(btns, text=self.t("btn_copy"), command=copy).pack(side=tk.LEFT, padx=(8, 0))
+        ttk.Button(btns, text=self.t("dlg_ok"), style="Accent.TButton",
+                   command=win.destroy).pack(side=tk.RIGHT)
+        win.bind("<Escape>", lambda _e: win.destroy())
+
+    def _on_paused(self, ok, fail, skip, out_root, failed=None, out=None):
+        """暂停：保留 .part 与快照中剩余文件，界面切到「继续」状态，不弹完成框。"""
+        self._set_busy(True, paused=True)
+        ctx = self._pause_ctx or {}
+        picked = ctx.get("picked") or []
+        remain = []
+        for e in picked:
+            dest = os.path.join(out_root, *[safe_name(p) for p in e["path"].split("/")])
+            if not (os.path.exists(dest) and os.path.getsize(dest) == e["size"]):
+                remain.append(e["path"])
+        url = ctx.get("url") or self.url_var.get().strip()
+        key = os.path.normcase(os.path.abspath(out or out_root))
+        tasks = _load_tasks()
+        for t in tasks:
+            saved = t.get("out_dir") or ""
+            if t.get("url") == url and os.path.normcase(os.path.abspath(saved)) == key:
+                t["checked"] = remain
+                t["updated_at"] = int(time.time())
+        _save_tasks(tasks)
+        self._refresh_restore_btn()
+        msg = self.t("msg_download_paused", done=ok + skip, left=len(remain))
+        self._info_key = None
+        self.info_var.set(msg)
+        self._log("[PAUSE] " + msg)
+
     def _finish(self, ok, fail, skip, out_root, failed=None, out=None):
+        self._pause_ctx = None
+        self._pause_requested = False
         self._set_busy(False)
         url = self.url_var.get().strip()
         key = os.path.normcase(os.path.abspath(out or out_root))
