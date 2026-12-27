@@ -279,6 +279,7 @@ class App:
         ttk.Label(head_top, text=self.t("header_title"), style="Header.TLabel").pack(anchor="w", side=tk.LEFT)
         lang_row = ttk.Frame(head_top, style="TFrame")
         lang_row.pack(side=tk.RIGHT)
+        ttk.Button(lang_row, text=self.t("btn_about"), command=self.on_about).pack(side=tk.LEFT, padx=(0, 10))
         ttk.Label(lang_row, text=self.t("language"), style="Sub.TLabel").pack(side=tk.LEFT, padx=(0, 6))
         self.lang_combo = ttk.Combobox(lang_row, textvariable=self.lang_var,
                                        values=[LANGUAGES["zh"], LANGUAGES["en"]],
@@ -414,6 +415,28 @@ class App:
         if n:
             text += f" ({n})"
         self.btn_restore.configure(text=text)
+
+    # ------------------------------------------------------------ 关于与声明
+    def on_about(self):
+        """显示防骗声明与免责声明，文字随界面语言切换。"""
+        win = tk.Toplevel(self.root)
+        win.title(self.t("dlg_about_title"))
+        win.transient(self.root)
+        win.resizable(False, False)
+        wrap = ttk.Frame(win)
+        wrap.pack(fill=tk.BOTH, expand=True, padx=12, pady=(12, 6))
+        body = tk.Text(wrap, width=88, height=28, wrap="word", bg="#fafbfc",
+                       fg=TEXT, relief="flat", font=(self.tr.ui_font, 9), padx=10, pady=8)
+        body.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        vsb = ttk.Scrollbar(wrap, orient="vertical", command=body.yview)
+        body.configure(yscrollcommand=vsb.set)
+        vsb.pack(side=tk.RIGHT, fill=tk.Y)
+        body.insert("1.0", self.t("about_body"))
+        body.configure(state="disabled")
+        bar = ttk.Frame(win)
+        bar.pack(fill=tk.X, padx=12, pady=(0, 12))
+        ttk.Button(bar, text=self.t("dlg_ok"), command=win.destroy).pack(side=tk.RIGHT)
+        win.bind("<Escape>", lambda e: win.destroy())
 
     # ------------------------------------------------------------ 语言切换
     def on_lang_change(self, _event=None):

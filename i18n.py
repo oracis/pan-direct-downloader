@@ -163,6 +163,22 @@ STRINGS = {
         "log_verify_ok": "    [校验通过] {info}",
         "log_verify_fail": "    [校验失败] {info}，已删除损坏的 .part 并重新下载",
         "msg_notify_done": "下载完成：成功 {ok}，失败 {fail}，跳过 {skip}",
+        "btn_about": "关于 / 声明",
+        "dlg_about_title": "关于与免责声明",
+        "about_body": (
+            "网盘直链下载器 · Pan Direct Downloader（MIT 开源）\n\n"
+            "【防骗声明】\n"
+            "本工具永久免费开源，无会员、无付费版、无广告、无内嵌推广、无第三方解析中转。\n"
+            "任何收费售卖、要求付费解锁、带广告弹窗的「网盘直链下载器」均非官方版本，属于二次打包或倒卖，请立即退款并向平台举报。\n"
+            "唯一官方渠道：github.com/oracis/pan-direct-downloader 的 Release 附件 pan-direct-downloader.exe。\n\n"
+            "【免责声明】\n"
+            "1. 仅供个人学习、技术交流与合法下载自己有权访问的文件，禁止商用；不破解会员限速、不绕过付费权限。\n"
+            "2. 本工具不存储、不上传、不分发任何文件内容，仅解析你提供的分享链接并从网盘官方 CDN 下载；内容版权归原权利人所有，请遵守当地法律与平台协议。\n"
+            "3. 与夸克网盘、百度网盘无任何关联或合作；接口可能随平台调整失效，第三方访问可能触发风控或账号限制（尤其百度网盘），后果自负。\n"
+            "4. 登录态仅保存在本机，不上传、不共享；导出的 aria2c / cURL 命令可能含 Cookie，请勿外传。\n"
+            "5. 本软件按「现状」提供，无明示或默示担保；使用产生的任何损失由使用者自行承担。\n"
+            "完整条款见仓库 DISCLAIMER.md。"
+        ),
     },
     "en": {
         "app_title": "Quark / Baidu Netdisk Direct Downloader  ·  No Client / Resumable",
@@ -311,6 +327,29 @@ STRINGS = {
         "log_verify_ok": "    [Verified] {info}",
         "log_verify_fail": "    [Verify failed] {info}; removed corrupted .part and will re-download",
         "msg_notify_done": "Download finished: {ok} succeeded, {fail} failed, {skip} skipped",
+        "btn_about": "About & Notice",
+        "dlg_about_title": "About & Disclaimer",
+        "about_body": (
+            "Pan Direct Downloader (MIT Open Source)\n\n"
+            "[ANTI-SCAM NOTICE]\n"
+            "This tool is permanently free and open source: no membership, no paid edition, no ads, "
+            "no embedded promotions, and no third-party relay server.\n"
+            "Any copy sold online, gated behind payment, or bundled with ads/promotions is NOT official "
+            "— it is an unauthorized repack. Request a refund and report it.\n"
+            "The only official source: github.com/oracis/pan-direct-downloader, release asset pan-direct-downloader.exe.\n\n"
+            "[DISCLAIMER]\n"
+            "1. For personal study, technical exchange, and lawful downloading of files you have the right "
+            "to access. Commercial use is prohibited. No bypassing of paid tiers or speed caps.\n"
+            "2. This tool does not store, upload, or distribute any file content. It only parses share URLs "
+            "you provide and downloads from the official netdisk CDN. Copyright belongs to the original "
+            "rights holders; comply with local laws and platform terms.\n"
+            "3. Not affiliated with Quark or Baidu. Parsing relies on public share endpoints and may break "
+            "at any time; third-party access may trigger rate limits or account restrictions (especially Baidu).\n"
+            "4. Login state is stored locally only and never uploaded. Exported aria2c / cURL commands may "
+            "contain cookies — do not share them.\n"
+            "5. Provided \"as is\", without warranty of any kind. You bear all risks and consequences.\n"
+            "Full terms: DISCLAIMER.md in the repository."
+        ),
     },
 }
 
