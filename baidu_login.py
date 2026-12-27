@@ -321,6 +321,67 @@ def launch_login(timeout: float = 300, on_status=None) -> tuple:
         _stop_edge(proc)
 
 
+def launch_verify_wizard(timeout: float = 300, on_status=None,
+                         confirm_event=None, cancel_event=None, open_url: str = ""):
+    """百度风控自愈向导：打开系统 Edge 到百度安全验证页，等用户本人完成验证后回读新 Cookie。
+
+    不代过验证码、不绕过风控；仅负责「打开验证页 → 检测登录态变化 → 自动接回下载」。
+    confirm_event 由 GUI 的「我已验证，继续」按钮置位，作为 Cookie 未变化时的兜底确认。
+    返回 (cookie_header, 用户名)；失败或取消返回 (None, 原因)。
+    """
+    edge = find_edge()
+    if not edge:
+        return None, "未找到系统 Microsoft Edge，无法完成安全验证"
+
+    def notify(msg):
+        if on_status:
+            on_status(msg)
+
+    os.makedirs(PROFILE_DIR, exist_ok=True)
+    port = _free_port()
+    proc = _launch_edge(port, headless=False)
+    ws = None
+    try:
+        ws = _CDP(_wait_cdp(port, proc))
+        target = open_url or "https://pan.baidu.com/disk/main"
+        try:
+            ws.call("Target.createTarget", {"url": target})
+        except Exception:
+            pass
+        initial = cookies_to_header(_read_baidu_cookies(ws))
+        notify("已打开百度安全验证页，请由本人完成验证…")
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if cancel_event is not None and cancel_event.is_set():
+                return None, "已取消安全验证向导"
+            if proc.poll() is not None:
+                return None, "已关闭验证窗口，未取得新登录态"
+            ck = cookies_to_header(_read_baidu_cookies(ws))
+            changed = bool(ck) and ck != initial
+            confirmed = confirm_event is not None and confirm_event.is_set()
+            if changed or confirmed:
+                if confirmed and confirm_event is not None:
+                    confirm_event.clear()
+                cks = {c["name"]: c["value"] for c in _read_baidu_cookies(ws)}
+                if cks.get("BDUSS"):
+                    ok, name = baidu_dl.BaiduShare(
+                        "https://pan.baidu.com/s/1placeholder", ck
+                    ).check_login()
+                    if ok:
+                        notify(f"验证通过，已恢复登录态：{name}")
+                        time.sleep(0.6)
+                        return ck, name
+                notify("仍在等待验证完成，请在 Edge 窗口中完成百度安全验证…")
+            time.sleep(2.0)
+        return None, f"等待安全验证超时（{int(timeout)} 秒）"
+    except Exception as e:
+        return None, f"安全验证向导启动失败：{str(e)[:160]}"
+    finally:
+        if ws:
+            ws.close()
+        _stop_edge(proc)
+
+
 if __name__ == "__main__":
     ck, who = launch_login()
     if ck:

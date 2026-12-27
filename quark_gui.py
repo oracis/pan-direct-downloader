@@ -23,6 +23,10 @@ from i18n import Translator, LANGUAGES, save_lang, normalize_lang
 from share_utils import normalize_share_text, free_space, remaining_bytes, RateLimiter
 from crc64_utils import digest_from_headers, verify_digest
 from notify_utils import SleepGuard, show_toast
+from precheck import run_precheck
+from verify_report import ReportRecorder
+import variant
+from variant import ENABLE_PRECHECK, ENABLE_REPORT, ENABLE_HEAL, VARIANT_TAG
 
 # ---------------------------------------------------------------- 配色
 BG = "#f4f6fa"
@@ -86,7 +90,7 @@ class App:
         self.root = root
         self.tr = Translator(lang)
         self.t = self.tr.t
-        self.root.title(self.t("app_title"))
+        self.root.title(self.t("app_title") + (f" · {VARIANT_TAG}" if VARIANT_TAG else ""))
         sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
         w = min(1180, max(900, sw - 80))
         h = min(900, max(740, sh - 80))
@@ -134,6 +138,12 @@ class App:
         self.risk_level = 0
         self.risk_118_streak = 0
         self.risk_cooldown_until = 0.0
+        self.precheck_result = None
+        self.last_report_path = ""
+        self._heal_done = threading.Event()
+        self._heal_active = False
+        self._heal_attempts = 0
+        self._heal_win = None
         self.root.after(80, self._poll)
         self.root.after(160, self._prompt_restore)
 
@@ -279,6 +289,9 @@ class App:
         ttk.Label(head_top, text=self.t("header_title"), style="Header.TLabel").pack(anchor="w", side=tk.LEFT)
         lang_row = ttk.Frame(head_top, style="TFrame")
         lang_row.pack(side=tk.RIGHT)
+        if VARIANT_TAG:
+            ttk.Label(lang_row, text=self.t("variant_label", tag=VARIANT_TAG),
+                      style="Sub.TLabel").pack(side=tk.LEFT, padx=(0, 10))
         ttk.Button(lang_row, text=self.t("btn_about"), command=self.on_about).pack(side=tk.LEFT, padx=(0, 10))
         ttk.Label(lang_row, text=self.t("language"), style="Sub.TLabel").pack(side=tk.LEFT, padx=(0, 6))
         self.lang_combo = ttk.Combobox(lang_row, textvariable=self.lang_var,
@@ -377,8 +390,13 @@ class App:
         bar.pack(fill=tk.X, pady=(0, 8))
         ttk.Label(bar, text=self.t("file_list"), style="TLabel").pack(side=tk.LEFT)
         ttk.Label(bar, textvariable=self.stat_var, style="CardSub.TLabel").pack(side=tk.LEFT, padx=12)
+        self.btn_precheck = ttk.Button(bar, text=self.t("btn_precheck"), command=self.on_precheck)
+        self.btn_precheck.pack(side=tk.LEFT, padx=(0, 12))
         self.btn_export = ttk.Button(bar, text=self.t("btn_export"), command=self.on_export)
         self.btn_export.pack(side=tk.LEFT, padx=(0, 12))
+        if ENABLE_REPORT:
+            self.btn_report = ttk.Button(bar, text=self.t("btn_report"), command=self.on_report)
+            self.btn_report.pack(side=tk.LEFT, padx=(0, 12))
         ttk.Button(bar, text=self.t("select_all"), command=lambda: self.on_select_all(True)).pack(side=tk.RIGHT, padx=(5, 0))
         ttk.Button(bar, text=self.t("select_none"), command=lambda: self.on_select_all(False)).pack(side=tk.RIGHT, padx=5)
         self.filter_entry = ttk.Entry(bar, textvariable=self.filter_var, width=18)
@@ -458,7 +476,7 @@ class App:
         key, args = self._info_key, self._info_args
         for w in self.root.winfo_children():
             w.destroy()
-        self.root.title(self.t("app_title"))
+        self.root.title(self.t("app_title") + (f" · {VARIANT_TAG}" if VARIANT_TAG else ""))
         self._style()
         self._build(initial_log="\n".join(self.tr.backend(line) for line in old_log.splitlines()))
         self._set_busy(self.busy, self._paused)
@@ -492,12 +510,15 @@ class App:
                 if kind == "log":
                     self._log(self.tr.backend(args[0]))
                 elif kind == "files":
+                    was_restore = self._restore_out_dir is not None
                     self._show_entries(args[0], args[1], args[2])
                     self._set_busy(False)
-                    if self._restore_out_dir is not None:
+                    if was_restore:
                         self._restore_out_dir = None
                         if self.checked:
                             self.on_download()
+                    elif ENABLE_PRECHECK and self.share and self.checked:
+                        self._start_precheck(auto=True)
                 elif kind in ("info", "status", "login_status"):
                     self._info_key = None
                     self.info_var.set(self.tr.backend(args[0]))
@@ -548,6 +569,18 @@ class App:
                     self._on_paused(*args)
                 elif kind == "export_ready":
                     self._show_export_dialog(*args)
+                elif kind == "precheck":
+                    self._show_precheck(*args)
+                elif kind == "heal_prompt":
+                    self._show_heal_wizard(*args)
+                elif kind == "heal_close":
+                    self._close_heal_wizard()
+                elif kind == "heal_cookie":
+                    ck, who = args
+                    self.cookie_var.set(ck)
+                    self.logged_user = who
+                    self.login_state_var.set(self.t("logged_in_as", name=who))
+                    self._set_info("msg_login_ok_info", name=who)
                 elif kind == "done":
                     self._finish(*args)
         except queue.Empty:
@@ -751,6 +784,143 @@ class App:
         if d:
             self.out_dir.set(d)
 
+    # ------------------------------------------------------------ 下载前体检
+    @staticmethod
+    def _fmt_eta(sec):
+        if sec is None:
+            return "?"
+        s = int(sec)
+        if s < 60:
+            return f"{s}s"
+        if s < 3600:
+            return f"{s // 60}m {s % 60}s"
+        return f"{s // 3600}h {(s % 3600) // 60}m"
+
+    def on_precheck(self):
+        if self.busy:
+            return
+        self._start_precheck(auto=False)
+
+    def _start_precheck(self, auto=False):
+        if not self.share:
+            if not auto:
+                messagebox.showwarning(self.t("dlg_tip"), self.t("msg_list_first"))
+            return
+        picked = [e for e in self.entries if not e["is_dir"] and e["path"] in self.checked]
+        if not picked:
+            if not auto:
+                messagebox.showwarning(self.t("dlg_tip"), self.t("msg_pick_one"))
+            return
+        out = self.out_dir.get().strip() or os.path.dirname(os.path.abspath(__file__))
+        workers, limit_kb = self._perf_opts()
+        ck = self.cookie_var.get().strip()
+        share = self.share
+        if ck and isinstance(share, baidu_dl.BaiduShare) and ck != getattr(share, "cookie_str", ""):
+            share.cookie_str = ck
+            share.session.cookies.update(baidu_dl.parse_cookie(ck))
+        self._set_info("status_prechecking")
+        threading.Thread(target=self._worker_precheck,
+                         args=(share, picked, out, workers, limit_kb, auto), daemon=True).start()
+
+    def _worker_precheck(self, share, picked, out, workers, limit_kb, auto):
+        res = run_precheck(share, picked, out, max_workers=workers,
+                           limit_kb=limit_kb, cancel=self.cancel)
+        self._post("precheck", res, auto)
+
+    def _precheck_display(self, res):
+        """把体检结构转成中英词条与摘要行。"""
+        verdict_key = {
+            "ok": "precheck_verdict_ok",
+            "warn": "precheck_verdict_warn",
+            "block": "precheck_verdict_block",
+        }.get(res.get("verdict"), "precheck_verdict_ok")
+        verdict = self.t(verdict_key)
+        need, free = human_size(res.get("need", 0)), human_size(res.get("free", 0))
+        lines = [
+            self.t("precheck_space_low" if not res.get("space_ok") else "precheck_space",
+                   need=need, free=free),
+            self.t("precheck_auth_login" if res.get("auth_note") == "logged_in" else "precheck_auth_guest"),
+        ]
+        if res.get("direct_ok"):
+            rng = self.t("precheck_range_yes" if res.get("range_ok") else "precheck_range_no")
+            lines.append(self.t("precheck_direct_ok", code=res.get("status_code", 0), range=rng))
+            if res.get("speed_bps", 0) > 0:
+                lines.append(self.t("precheck_speed",
+                                    speed=human_size(int(res["speed_bps"])) + "/s",
+                                    eta=self._fmt_eta(res.get("eta_sec"))))
+            else:
+                lines.append(self.t("precheck_speed_unknown"))
+        else:
+            lines.append(self.t("precheck_direct_bad", msg=res.get("risk_msg") or "error"))
+        if res.get("risk_state") == "captcha":
+            lines.append(self.t("precheck_risk_captcha"))
+        elif res.get("risk_state") == "degrade":
+            lines.append(self.t("precheck_risk_degrade"))
+        lines.append(self.t("precheck_recommend", workers=res.get("recommend_workers", 1)))
+        short = (f"{need}/{free} · "
+                 + (self.t("precheck_speed", speed=human_size(int(res.get("speed_bps", 0))) + "/s",
+                           eta=self._fmt_eta(res.get("eta_sec")))
+                    if res.get("speed_bps", 0) > 0 else self.t("precheck_speed_unknown")))
+        return verdict, lines, short
+
+    def _show_precheck(self, res, auto=False):
+        self.precheck_result = res
+        verdict, lines, short = self._precheck_display(res)
+        self._log(self.t("log_precheck_done", verdict=verdict, detail=short))
+        for line in lines:
+            self._log("      " + line)
+        self.info_var.set(f"{verdict} · {short}")
+        self._info_key = None
+        if not auto:
+            win = tk.Toplevel(self.root)
+            win.title(self.t("dlg_precheck_title"))
+            win.transient(self.root)
+            win.grab_set()
+            win.configure(bg=BG)
+            box = tk.Text(win, width=76, height=12, wrap="word", bg="#fafbfc",
+                          fg=TEXT, relief="flat", font=(self.tr.ui_font, 9), padx=10, pady=8)
+            box.pack(fill=tk.BOTH, expand=True, padx=12, pady=(12, 6))
+            box.insert("1.0", verdict + "\n" + "\n".join(lines) + "\n")
+            box.configure(state="disabled")
+            bar = ttk.Frame(win, style="TFrame")
+            bar.pack(fill=tk.X, padx=12, pady=(0, 12))
+            ttk.Button(bar, text=self.t("dlg_ok"), style="Accent.TButton",
+                       command=win.destroy).pack(side=tk.RIGHT)
+            win.bind("<Escape>", lambda e: win.destroy())
+        elif res.get("verdict") == "block":
+            self._log("[!] " + verdict)
+
+    # ------------------------------------------------------------ 验收报告
+    def on_report(self):
+        if not getattr(self, "last_report_path", ""):
+            messagebox.showinfo(self.t("dlg_report_title"), self.t("msg_report_none"))
+            return
+        try:
+            with open(self.last_report_path, encoding="utf-8") as f:
+                content = f.read()
+        except Exception as e:
+            messagebox.showerror(self.t("dlg_report_title"), str(e))
+            return
+        win = tk.Toplevel(self.root)
+        win.title(self.t("dlg_report_title"))
+        win.transient(self.root)
+        win.configure(bg=BG)
+        win.geometry("780x460")
+        box = tk.Text(win, wrap="none", bg="#fafbfc", fg=TEXT, relief="flat",
+                      font=("Consolas", 9), padx=10, pady=8)
+        box.pack(fill=tk.BOTH, expand=True, padx=12, pady=(12, 6))
+        box.insert("1.0", content)
+        box.configure(state="disabled")
+        bar = ttk.Frame(win, style="TFrame")
+        bar.pack(fill=tk.X, padx=12, pady=(0, 12))
+        ttk.Button(bar, text=self.t("dlg_ok"), style="Accent.TButton",
+                   command=win.destroy).pack(side=tk.RIGHT)
+        if os.name == "nt":
+            ttk.Button(bar, text=self.t("btn_save"),
+                       command=lambda: os.startfile(os.path.dirname(self.last_report_path))
+                       ).pack(side=tk.LEFT)
+        win.bind("<Escape>", lambda e: win.destroy())
+
     # ------------------------------------------------------------ 下载
     def _set_busy(self, busy: bool, paused: bool = False):
         self.busy = busy
@@ -762,6 +932,10 @@ class App:
         self.btn_list.configure(state="disabled" if busy else "normal")
         self.btn_restore.configure(state="disabled" if busy else "normal")
         self.btn_export.configure(state="disabled" if busy else "normal")
+        if hasattr(self, "btn_precheck"):
+            self.btn_precheck.configure(state="disabled" if busy else "normal")
+        if hasattr(self, "btn_report"):
+            self.btn_report.configure(state="disabled" if busy else "normal")
         self.btn_download.configure(state="disabled" if busy else "normal")
         self.btn_pause.configure(state="normal" if busy else "disabled",
                                  text=self.t("resume") if self._paused else self.t("pause"))
@@ -808,7 +982,7 @@ class App:
         workers, limit_kb = self._perf_opts()
         threading.Thread(target=self._worker_download, args=(
             remain, out, self.auto_retry_var.get(), self.parallel_var.get(),
-            workers, limit_kb), daemon=True).start()
+            workers, limit_kb, ctx.get("url") or ""), daemon=True).start()
 
     def _perf_opts(self):
         """在主线程快照性能设置，避免后台线程读取 Tk 控件。"""
@@ -886,10 +1060,10 @@ class App:
         workers, limit_kb = self._perf_opts()
         threading.Thread(target=self._worker_download, args=(
             picked, out_abs, self.auto_retry_var.get(), self.parallel_var.get(),
-            workers, limit_kb), daemon=True).start()
+            workers, limit_kb, self.url_var.get().strip()), daemon=True).start()
 
     def _worker_download(self, picked, out_root, auto_retry=True, parallel=True,
-                         max_workers=8, limit_kb=0):
+                         max_workers=8, limit_kb=0, share_url=""):
         qs = self.share
         out_root = os.path.abspath(out_root)
         total_bytes = sum(e["size"] for e in picked)
@@ -898,6 +1072,7 @@ class App:
         done_map = {}
         failed = []
         limiter = RateLimiter(limit_kb * 1024)
+        recorder = ReportRecorder(share_url, out_root, self.tr.lang) if ENABLE_REPORT else None
         self._post("log", self.t("log_perf", workers=max_workers,
                                  limit=self.t("limit_unlimited") if limit_kb <= 0
                                  else self.t("limit_value", limit=limit_kb)))
@@ -917,6 +1092,9 @@ class App:
                 done_map[e["fid"]] = dest
                 skip += 1
                 done_bytes += e["size"]
+                if recorder:
+                    recorder.add(rel, e["size"], e["size"], ok=True, skipped=True,
+                                 note="已存在，跳过 / already present")
                 continue
 
             dup = self._find_dup(done_map, e, dest)
@@ -928,9 +1106,14 @@ class App:
                 done_map[e["fid"]] = dest
                 skip += 1
                 done_bytes += e["size"]
+                if recorder:
+                    recorder.add(rel, e["size"], e["size"], ok=True, skipped=True,
+                                 note="复用同尺寸文件 / copied from duplicate")
                 continue
 
             base_done = done_bytes
+            t_file = time.time()
+            rec = {"digest": None, "verify_ok": None, "verify_info": ""}
             last_stat = {"t": time.time(), "bytes": 0, "speed": 0.0}
 
             def on_progress(written, tag=""):
@@ -949,7 +1132,13 @@ class App:
 
             success = self._download_auto(qs, e, dest, e["size"], on_progress,
                                           auto_retry=auto_retry, parallel=parallel,
-                                          max_workers=max_workers, limiter=limiter)
+                                          max_workers=max_workers, limiter=limiter, record=rec)
+            got = os.path.getsize(dest) if success and os.path.exists(dest) else (
+                os.path.getsize(dest + ".part") if os.path.exists(dest + ".part") else 0)
+            if recorder:
+                recorder.add(rel, got, e["size"], ok=success, digest=rec["digest"],
+                             verify_ok=rec["verify_ok"], verify_info=rec["verify_info"],
+                             elapsed=time.time() - t_file)
             if success:
                 done_map[e["fid"]] = dest
                 ok += 1
@@ -959,6 +1148,12 @@ class App:
                 fail += 1
                 failed.append(rel)
                 self._post("log", self.t("log_fail_file"))
+
+        if recorder and recorder.items:
+            report_path = recorder.save()
+            if report_path:
+                self.last_report_path = report_path
+                self._post("log", self.t("log_report_line", path=report_path))
 
         if self._pause_requested:
             self._post("paused", ok, fail, skip, out_root, failed, out_root)
@@ -974,7 +1169,7 @@ class App:
         return None
 
     def _download_auto(self, qs, entry, dest, expect_size, progress_cb,
-                       auto_retry=True, parallel=True, max_workers=8, limiter=None):
+                       auto_retry=True, parallel=True, max_workers=8, limiter=None, record=None):
         """自动续连下载：每轮重新取直链，按 .part 已下字节 Range 续传；完成后校验服务端摘要。"""
         os.makedirs(os.path.dirname(os.path.abspath(dest)), exist_ok=True)
         part = dest + ".part"
@@ -995,6 +1190,10 @@ class App:
             if isinstance(qs, baidu_dl.BaiduShare) and auto_retry:
                 cd = self.risk_cooldown_until - time.time()
                 if cd > 0:
+                    if ENABLE_HEAL and not self._heal_active and self._heal_attempts < 2:
+                        if self._heal_baidu_risk(qs):
+                            dl.cookies.update(qs.session.cookies)
+                            continue
                     msg = self.t("status_risk_cooldown", sec=int(cd), workers=self.risk_workers)
                     self._post("log", "    [i] " + msg)
                     self._post("status", msg)
@@ -1004,7 +1203,7 @@ class App:
             have = os.path.getsize(part) if os.path.exists(part) else 0
             if expect_size and have >= expect_size:
                 self._on_baidu_progress(qs, full=True, max_workers=max_workers)
-                return self._finalize_part(part, dest, digest)
+                return self._finalize_part(part, dest, digest, record)
 
             # 每轮重新取直链，解决百度/夸克直链过期问题
             try:
@@ -1012,7 +1211,10 @@ class App:
             except Exception as ex:
                 msg = str(ex)
                 if any(k in msg for k in ("errno=-20", "验证码", "CAPTCHA")):
-                    self._on_baidu_risk(-20, qs)
+                    healed = self._on_baidu_risk(-20, qs)
+                    if healed and ENABLE_HEAL and not self.cancel.is_set():
+                        dl.cookies.update(qs.session.cookies)
+                        continue
                 elif isinstance(qs, baidu_dl.BaiduShare) and ("118" in msg or "违规" in msg):
                     self._on_baidu_risk(118, qs)
                 if any(k in msg for k in ("41006", "分享不存在", "Share does not exist", "Cookie",
@@ -1032,7 +1234,7 @@ class App:
                     dl, url, part, dest, have, expect_size, progress_cb,
                     workers=self._workers_for(qs, max_workers),
                     is_baidu=isinstance(qs, baidu_dl.BaiduShare),
-                    limiter=limiter, digest=digest)
+                    limiter=limiter, digest=digest, record=record)
                 if ok:
                     self._on_baidu_progress(qs, full=True, max_workers=max_workers)
                     return True
@@ -1054,7 +1256,7 @@ class App:
                             digest[0] = digest_from_headers(r.headers)
                         if r.status_code == 416:
                             if expect_size and have >= expect_size:
-                                return self._finalize_part(part, dest, digest)
+                                return self._finalize_part(part, dest, digest, record)
                             with dl.get(url, stream=True, timeout=(15, 90)) as r2:
                                 r2.raise_for_status()
                                 if digest[0] is None:
@@ -1127,21 +1329,91 @@ class App:
         return min(self.risk_workers, cap) if isinstance(qs, baidu_dl.BaiduShare) else cap
 
     def _on_baidu_risk(self, kind, qs):
-        """百度风控自适应：118 降级降并发，-20 强制冷却。"""
+        """百度风控自适应：118 降级降并发，-20 冷却；自愈版额外拉起安全验证向导。"""
         if not isinstance(qs, baidu_dl.BaiduShare):
-            return
+            return False
         old = self.risk_workers
         if kind == -20:
             self.risk_level = 3
             self.risk_workers = 2
             self.risk_cooldown_until = time.time() + 90
+            if ENABLE_HEAL:
+                return self._heal_baidu_risk(qs)
             self._post("log", self.t("log_risk_captcha", sec=90))
-        else:
-            self.risk_118_streak += 1
-            self.risk_level = 1 if self.risk_118_streak == 1 else 2
-            self.risk_workers = 4 if self.risk_level == 1 else 2
-            if self.risk_workers != old:
-                self._post("log", self.t("log_risk_downgrade", old=old, new=self.risk_workers))
+            return False
+        self.risk_118_streak += 1
+        self.risk_level = 1 if self.risk_118_streak == 1 else 2
+        self.risk_workers = 4 if self.risk_level == 1 else 2
+        if self.risk_workers != old:
+            self._post("log", self.t("log_risk_downgrade", old=old, new=self.risk_workers))
+        return False
+
+    def _heal_baidu_risk(self, qs):
+        """风控自愈向导：打开 Edge 让本人完成百度安全验证，回读新 Cookie 后接着 .part 续传。"""
+        if not ENABLE_HEAL or not isinstance(qs, baidu_dl.BaiduShare):
+            return False
+        if self._heal_active or self._heal_attempts >= 2 or self.cancel.is_set():
+            return False
+        self._heal_active = True
+        self._heal_attempts += 1
+        self._heal_done.clear()
+        try:
+            self._post("log", self.t("log_heal_start"))
+            self._post("status", self.t("status_heal_wait"))
+            self._post("heal_prompt", self.t("msg_heal_start"))
+            ck, who = baidu_login.launch_verify_wizard(
+                timeout=300,
+                on_status=lambda msg: self._post("login_status", msg),
+                confirm_event=self._heal_done,
+                cancel_event=self.cancel,
+                open_url=self.url_var.get().strip() or "https://pan.baidu.com/disk/main",
+            )
+            if ck:
+                qs.cookie_str = ck
+                qs.session.cookies.update(baidu_dl.parse_cookie(ck))
+                self.risk_cooldown_until = 0.0
+                self.risk_workers = 8
+                self.risk_level = 0
+                self.risk_118_streak = 0
+                self._post("heal_cookie", ck, who)
+                self._post("log", "[HEAL] " + self.t("msg_heal_ok"))
+                return True
+            self._post("log", "[HEAL] " + self.t("msg_heal_fail", reason=self.tr.backend(who)))
+            return False
+        finally:
+            self._heal_active = False
+            self._post("heal_close")
+
+    def _show_heal_wizard(self, msg):
+        """非模态提示窗：Edge 验证页在前台，用户完成后点按钮置位 _heal_done。"""
+        self._close_heal_wizard()
+        win = tk.Toplevel(self.root)
+        win.title(self.t("dlg_heal_title"))
+        win.transient(self.root)
+        win.configure(bg=BG)
+        ttk.Label(win, text=msg, wraplength=440, justify=tk.LEFT,
+                  background=BG, foreground=TEXT).pack(anchor="w", padx=14, pady=(14, 8))
+        bar = ttk.Frame(win, style="TFrame")
+        bar.pack(fill=tk.X, padx=14, pady=(0, 14))
+        ttk.Button(bar, text=self.t("btn_heal_done"), style="Accent.TButton",
+                   command=lambda: self._heal_done.set()).pack(side=tk.RIGHT)
+        ttk.Button(bar, text=self.t("cancel"),
+                   command=lambda: (self.cancel.set(), self._heal_done.set())
+                   ).pack(side=tk.RIGHT, padx=(0, 8))
+        win.update_idletasks()
+        x = self.root.winfo_x() + (self.root.winfo_width() - win.winfo_width()) // 2
+        y = self.root.winfo_y() + (self.root.winfo_height() - win.winfo_height()) // 2
+        win.geometry(f"+{max(0, x)}+{max(0, y)}")
+        self._heal_win = win
+
+    def _close_heal_wizard(self):
+        win = getattr(self, "_heal_win", None)
+        if win is not None:
+            try:
+                win.destroy()
+            except Exception:
+                pass
+            self._heal_win = None
 
     def _on_baidu_progress(self, qs, full=False, max_workers=8):
         """下载有进展时逐步恢复并发档位；恢复不超过用户设定的连接上限。"""
@@ -1156,9 +1428,14 @@ class App:
             self.risk_level = 0 if self.risk_workers >= min(8, cap) else 1
             self._post("log", self.t("log_risk_recover", workers=self.risk_workers))
 
-    def _finalize_part(self, part, dest, digest):
+    def _finalize_part(self, part, dest, digest, record=None):
         """校验服务端权威摘要（OSS CRC64 / 百度 MD5 / CRC32）后落盘。"""
+        if record is not None:
+            record["digest"] = digest[0] if digest else None
         ok, info = verify_digest(part, digest[0] if digest else None)
+        if record is not None:
+            record["verify_ok"] = ok
+            record["verify_info"] = info
         if not ok:
             try:
                 os.remove(part)
@@ -1173,7 +1450,7 @@ class App:
 
     def _download_parallel(self, dl, url, part, dest, have, expect_size, progress_cb,
                            workers=8, block_size=2 * 1024 * 1024, is_baidu=False,
-                           limiter=None, digest=None):
+                           limiter=None, digest=None, record=None):
         """多路 Range 分块并发写入同一 .part（夸克 / 百度通用），返回 (完成, 原因, 是否致命)。"""
         import concurrent.futures
 
@@ -1185,7 +1462,7 @@ class App:
                 f.truncate(have)
         remain = expect_size - have
         if remain <= 0:
-            return self._finalize_part(part, dest, digest), "", False
+            return self._finalize_part(part, dest, digest, record), "", False
         blocks = []
         for i in range((remain + block_size - 1) // block_size):
             st = have + i * block_size
@@ -1276,7 +1553,7 @@ class App:
             f.truncate(keep)
 
         if k == len(blocks) and keep == expect_size:
-            return self._finalize_part(part, dest, digest), "", False
+            return self._finalize_part(part, dest, digest, record), "", False
         return False, reason[0] or self.t("reason_partial", size=human_size(keep)), False
 
     def _write_stream(self, resp, part, dest, start, mode, expect_size, progress_cb,
@@ -1299,7 +1576,7 @@ class App:
                 with open(part, "r+b") as f:
                     f.truncate(expect_size)
             return False
-        return self._finalize_part(part, dest, digest)
+        return self._finalize_part(part, dest, digest, record)
 
     # ------------------------------------------------------------ 导出直链 / 命令
     @staticmethod
@@ -1430,6 +1707,8 @@ class App:
 
     def _on_paused(self, ok, fail, skip, out_root, failed=None, out=None):
         """暂停：保留 .part 与快照中剩余文件，界面切到「继续」状态，不弹完成框。"""
+        self._close_heal_wizard()
+        self._heal_attempts = 0
         self._set_busy(True, paused=True)
         ctx = self._pause_ctx or {}
         picked = ctx.get("picked") or []
@@ -1454,6 +1733,8 @@ class App:
         self._log("[PAUSE] " + msg)
 
     def _finish(self, ok, fail, skip, out_root, failed=None, out=None):
+        self._close_heal_wizard()
+        self._heal_attempts = 0
         self._pause_ctx = None
         self._pause_requested = False
         self._set_busy(False)
