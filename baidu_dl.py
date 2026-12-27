@@ -165,40 +165,55 @@ class BaiduShare:
         rec(root_items, "")
         return out
 
-    def get_direct_url(self, fid: str, tok: str = "") -> str:
-        """用登录态换取下载直链。"""
+    def get_direct_url(self, fid: str, tok: str = "", retries: int = 2) -> str:
+        """用登录态换取下载直链；errno=118 是百度动态风控，低频换签名重试。"""
         if not self.share_uk:
             self._verify()
             self._load_page()
-        tpl = self.session.get(
-            TPL_URL,
-            params={"fields": "sign,timestamp", "channel": "chunlei",
-                    "web": 1, "app_id": 250528, "clienttype": 0,
-                    "surl": "1" + self.surl},
-            headers={"Referer": self.ref},
-            timeout=TIMEOUT,
-        ).json()
-        if tpl.get("errno") != 0:
-            raise RuntimeError(f"获取分享签名失败（errno={tpl.get('errno')}）")
-        data = tpl.get("data") or {}
         last_err = ""
-        # 游客态需带 sekey，登录态有时相反，两种都试一遍以兼容
-        for with_sekey in ([True, False] if self.sekey else [False]):
-            form = {"encrypt": "0", "product": "share"}
-            if with_sekey and self.sekey:
-                form["extra"] = json.dumps({"sekey": self.sekey})
-            form.update({"timestamp": data["timestamp"], "uk": self.share_uk,
-                         "primaryid": self.shareid, "fid_list": json.dumps([str(fid)])})
-            r = self.session.post(
-                DOWNLOAD_URL,
-                params={"channel": "chunlei", "web": 1, "app_id": 250528,
-                        "sign": data["sign"], "timestamp": data["timestamp"]},
-                data=form,
+        for attempt in range(1, retries + 1):
+            tpl = self.session.get(
+                TPL_URL,
+                params={"fields": "sign,timestamp", "channel": "chunlei",
+                        "web": 1, "app_id": 250528, "clienttype": 0,
+                        "surl": "1" + self.surl},
                 headers={"Referer": self.ref},
                 timeout=TIMEOUT,
-            )
-            d = r.json()
-            if d.get("errno") == 0 and isinstance(d.get("list"), list) and d["list"]:
-                return d["list"][0].get("dlink", "")
-            last_err = f"errno={d.get('errno')}：{d.get('show_msg') or d.get('errmsg') or ''}"
+            ).json()
+            if tpl.get("errno") != 0:
+                raise RuntimeError(f"获取分享签名失败（errno={tpl.get('errno')}）")
+            data = tpl.get("data") or {}
+            # 优先带 sekey；第 2 轮起补不带 sekey 的兜底形式
+            forms = [True] if self.sekey else [False]
+            if attempt >= 2:
+                forms.append(not forms[0])
+            for with_sekey in forms:
+                form = {"encrypt": "0", "product": "share"}
+                if with_sekey and self.sekey:
+                    form["extra"] = json.dumps({"sekey": self.sekey})
+                form.update({"timestamp": data["timestamp"], "uk": self.share_uk,
+                             "primaryid": self.shareid, "fid_list": json.dumps([str(fid)])})
+                r = self.session.post(
+                    DOWNLOAD_URL,
+                    params={"channel": "chunlei", "web": 1, "app_id": 250528,
+                            "sign": data["sign"], "timestamp": data["timestamp"]},
+                    data=form,
+                    headers={"Referer": self.ref},
+                    timeout=TIMEOUT,
+                )
+                d = r.json()
+                if d.get("errno") == 0 and isinstance(d.get("list"), list) and d["list"]:
+                    return d["list"][0].get("dlink", "")
+                code = d.get("errno")
+                last_err = f"errno={code}：{d.get('show_msg') or d.get('errmsg') or ''}"
+                if code == 118:
+                    last_err = "errno=118：百度风控临时拒绝直链（自动重试中）"
+                    continue
+                # 明确不可恢复的提取码/权限错误不再重试
+                if code == -20:
+                    raise RuntimeError("取直链失败（errno=-20：百度要求安全验证，请在浏览器登录 pan.baidu.com 完成验证码后重试）")
+                if code in (105, 110, 120):
+                    raise RuntimeError(f"取直链失败（{last_err}）")
+            if attempt < retries:
+                time.sleep(2.0 * attempt)
         raise RuntimeError(f"取直链失败（{last_err}）")

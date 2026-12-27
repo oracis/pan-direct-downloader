@@ -576,8 +576,9 @@ class App:
                 url = qs.get_direct_url(entry["fid"], entry["tok"])
             except Exception as ex:
                 msg = str(ex)
-                if any(k in msg for k in ("errno=118", "违规", "41006", "分享不存在", "Cookie", "未登录")):
-                    self._post("log", f"    [停止] 取直链被拒绝：{msg[:120]}")
+                if any(k in msg for k in ("41006", "分享不存在", "Cookie", "未登录", "errno=-20", "验证码")):
+                    self._post("log", f"    [停止] 取直链被拒绝：{msg[:160]}")
+                    self._post("status", f"百度风控：{msg[:130]}")
                     return False
                 url = None
                 reason = f"取直链失败：{msg[:100]}"
