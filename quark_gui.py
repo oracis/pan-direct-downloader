@@ -55,7 +55,10 @@ class App:
         self.logged_user = ""
         self._info_key = "initial_info"
         self._info_args = {}
-        self.out_dir = tk.StringVar(value=os.path.join(os.path.dirname(os.path.abspath(__file__)), "downloads"))
+        # 打包为单文件 exe 后 __file__ 指向临时解压目录，须以 exe 所在目录为基准
+        base_dir = (os.path.dirname(sys.executable) if getattr(sys, "frozen", False)
+                    else os.path.dirname(os.path.abspath(__file__)))
+        self.out_dir = tk.StringVar(value=os.path.join(base_dir, "downloads"))
         self.url_var = tk.StringVar()
         self.cookie_var = tk.StringVar()
         self.login_state_var = tk.StringVar(value=self.t("not_logged_in"))
