@@ -5,6 +5,7 @@
 import os
 import re
 import sys
+import json
 import time
 import queue
 import threading
@@ -31,6 +32,51 @@ BORDER = "#e5e7eb"
 OK = "#16a34a"
 ERR = "#dc2626"
 
+# 未完成任务快照（只存分享链接、勾选路径与保存目录，不存 Cookie / 登录凭据）
+TASK_DIR = os.path.join(os.path.expanduser("~"), ".pan_direct_downloader")
+TASK_PATH = os.path.join(TASK_DIR, "tasks.json")
+
+
+def _load_tasks():
+    try:
+        with open(TASK_PATH, encoding="utf-8") as f:
+            d = json.load(f)
+        return [t for t in (d.get("tasks") or []) if isinstance(t, dict) and t.get("url")]
+    except Exception:
+        return []
+
+
+def _save_tasks(tasks):
+    try:
+        os.makedirs(TASK_DIR, exist_ok=True)
+        tmp = TASK_PATH + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"version": 1, "tasks": list(tasks)[-10:]}, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, TASK_PATH)
+    except Exception:
+        pass
+
+
+def _pending_tasks():
+    """过滤出尚未全部落盘的快照任务，返回剩余待下路径。"""
+    out = []
+    for t in _load_tasks():
+        out_dir = t.get("out_dir") or ""
+        checked = t.get("checked") or []
+        if not out_dir or not checked:
+            continue
+        remain = []
+        for rel in checked:
+            dest = os.path.join(out_dir, *[safe_name(p) for p in rel.split("/")])
+            if os.path.exists(dest) and os.path.getsize(dest) > 0 and not os.path.exists(dest + ".part"):
+                continue
+            remain.append(rel)
+        if remain:
+            item = dict(t)
+            item["checked"] = remain
+            out.append(item)
+    return out
+
 
 class App:
     def __init__(self, root: tk.Tk, lang: str = None):
@@ -40,9 +86,9 @@ class App:
         self.root.title(self.t("app_title"))
         sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
         w = min(1180, max(900, sw - 80))
-        h = min(900, max(700, sh - 80))
+        h = min(900, max(740, sh - 80))
         self.root.geometry(f"{w}x{h}")
-        self.root.minsize(900, min(700, sh - 100))
+        self.root.minsize(900, min(740, sh - 100))
         self.root.configure(bg=BG)
 
         self.q = queue.Queue()
@@ -71,7 +117,60 @@ class App:
 
         self._style()
         self._build()
+        self._restore_checked = None
+        self._restore_out_dir = None
+        self.risk_workers = 8          # 百度动态并发档位：8 / 4 / 2
+        self.risk_level = 0
+        self.risk_118_streak = 0
+        self.risk_cooldown_until = 0.0
         self.root.after(80, self._poll)
+        self.root.after(160, self._prompt_restore)
+
+    # ------------------------------------------------------------ 启动恢复
+    def _prompt_restore(self):
+        tasks = _pending_tasks()
+        if not tasks:
+            return
+        preview = "\n".join(
+            f"· {(t.get('title') or t['url'])[:68]}  ({len(t['checked'])} file(s))"
+            for t in tasks[:3]
+        )
+        if messagebox.askyesno(self.t("dlg_restore_title"),
+                               self.t("msg_restore_ask", count=len(tasks), preview=preview)):
+            self._start_restore(tasks[0])
+        else:
+            self._log(self.t("msg_restore_skip"))
+
+    def _start_restore(self, task):
+        self._restore_checked = set(task.get("checked") or [])
+        self._restore_out_dir = task.get("out_dir") or ""
+        self.url_var.set(task["url"])
+        if self._restore_out_dir:
+            self.out_dir.set(self._restore_out_dir)
+        self.mode = task.get("mode") or ("baidu" if "pan.baidu.com" in task["url"] else "quark")
+        self._set_info("status_restoring")
+        self._log(self.t("msg_restore_ready"))
+        self.on_list()
+
+    def _save_current_task(self, picked, out):
+        url = self.url_var.get().strip()
+        if not url:
+            return
+        def same(t):
+            saved = t.get("out_dir") or ""
+            return (t.get("url") == url and
+                    os.path.normcase(os.path.abspath(saved)) ==
+                    os.path.normcase(os.path.abspath(out)))
+        tasks = [t for t in _load_tasks() if not same(t)]
+        tasks.append({
+            "url": url,
+            "mode": self.mode,
+            "out_dir": out,
+            "checked": [e["path"] for e in picked],
+            "title": getattr(self.share, "title", "") or "",
+            "updated_at": int(time.time()),
+        })
+        _save_tasks(tasks)
 
     # ------------------------------------------------------------ 样式
     def _style(self):
@@ -270,6 +369,10 @@ class App:
                 elif kind == "files":
                     self._show_entries(args[0], args[1], args[2])
                     self._set_busy(False)
+                    if self._restore_out_dir is not None:
+                        self._restore_out_dir = None
+                        if self.checked:
+                            self.on_download()
                 elif kind in ("info", "status", "login_status"):
                     self._info_key = None
                     self.info_var.set(self.tr.backend(args[0]))
@@ -434,10 +537,13 @@ class App:
 
     def _show_entries(self, items, title, author):
         self.entries = items
-        self.checked = set()
-        for e in items:
-            if not e["is_dir"]:
-                self.checked.add(e["path"])
+        if self._restore_checked is not None:
+            valid = {e["path"] for e in items if not e["is_dir"]}
+            self.checked = set(self._restore_checked) & valid
+            self._log(self.t("msg_restore_selected", count=len(self.checked)))
+            self._restore_checked = None
+        else:
+            self.checked = {e["path"] for e in items if not e["is_dir"]}
         self._refresh_tree()
 
     def _refresh_tree(self):
@@ -530,6 +636,7 @@ class App:
             messagebox.showwarning(self.t("dlg_tip"), self.t("msg_choose_dir"))
             return
         self.cancel.clear()
+        self._save_current_task(picked, os.path.abspath(out))
         self._set_busy(True)
         self.prog["value"] = 0
         self._log(self.t("msg_start_download", count=len(picked), out=out))
@@ -542,6 +649,7 @@ class App:
         done_bytes = 0
         ok = fail = skip = 0
         done_map = {}
+        failed = []
 
         for idx, e in enumerate(picked, 1):
             if self.cancel.is_set():
@@ -598,9 +706,10 @@ class App:
                 self._post("log", self.t("log_ok_file", size=human_size(e["size"]), dest=dest))
             else:
                 fail += 1
+                failed.append(rel)
                 self._post("log", self.t("log_fail_file"))
 
-        self._post("done", ok, fail, skip, out_root)
+        self._post("done", ok, fail, skip, out_root, failed, out_root)
 
     @staticmethod
     def _find_dup(done_map, entry, dest):
@@ -627,8 +736,18 @@ class App:
         for attempt in range(1, max_attempts + 1):
             if self.cancel.is_set():
                 return False
+            if isinstance(qs, baidu_dl.BaiduShare) and auto_retry:
+                cd = self.risk_cooldown_until - time.time()
+                if cd > 0:
+                    msg = self.t("status_risk_cooldown", sec=int(cd), workers=self.risk_workers)
+                    self._post("log", "    [i] " + msg)
+                    self._post("status", msg)
+                    if self.cancel.wait(min(cd, 30)):
+                        return False
+                    continue
             have = os.path.getsize(part) if os.path.exists(part) else 0
             if expect_size and have >= expect_size:
+                self._on_baidu_progress(qs, full=True)
                 os.replace(part, dest)
                 return True
 
@@ -637,6 +756,10 @@ class App:
                 url = qs.get_direct_url(entry["fid"], entry["tok"])
             except Exception as ex:
                 msg = str(ex)
+                if any(k in msg for k in ("errno=-20", "验证码", "CAPTCHA")):
+                    self._on_baidu_risk(-20, qs)
+                elif isinstance(qs, baidu_dl.BaiduShare) and ("118" in msg or "违规" in msg):
+                    self._on_baidu_risk(118, qs)
                 if any(k in msg for k in ("41006", "分享不存在", "Share does not exist", "Cookie",
                                           "未登录", "Not logged in", "errno=-20", "验证码", "CAPTCHA")):
                     self._post("log", self.t("msg_stop_direct", msg=msg[:160]))
@@ -649,16 +772,22 @@ class App:
             if isinstance(qs, baidu_dl.BaiduShare):
                 dl.cookies.update(qs.session.cookies)
 
-            if url and parallel and isinstance(qs, baidu_dl.BaiduShare) and expect_size > 0:
+            if url and parallel and expect_size > 0:
                 ok, reason, fatal = self._download_parallel(
-                    dl, url, part, dest, have, expect_size, progress_cb)
+                    dl, url, part, dest, have, expect_size, progress_cb,
+                    workers=self._workers_for(qs),
+                    is_baidu=isinstance(qs, baidu_dl.BaiduShare))
                 if ok:
+                    self._on_baidu_progress(qs, full=True)
                     return True
                 have = os.path.getsize(part) if os.path.exists(part) else 0
                 if fatal:
                     self._post("log", self.t("msg_refused_direct", reason=reason))
                     self._post("status", self.t("status_refused_direct", reason=reason))
                     return False
+                if isinstance(qs, baidu_dl.BaiduShare) and reason and any(
+                        k in reason for k in ("118", "403", "违规")):
+                    self._on_baidu_risk(118, qs)
 
             if url:
                 start = have
@@ -672,6 +801,7 @@ class App:
                             with dl.get(url, stream=True, timeout=(15, 90)) as r2:
                                 r2.raise_for_status()
                                 if self._write_stream(r2, part, dest, 0, "wb", expect_size, progress_cb):
+                                    self._on_baidu_progress(qs, full=True)
                                     return True
                             reason = self.t("reason_no_resume")
                         else:
@@ -698,6 +828,7 @@ class App:
                             else:
                                 mode = "ab" if start > 0 else "wb"
                             if self._write_stream(r, part, dest, start, mode, expect_size, progress_cb):
+                                self._on_baidu_progress(qs, full=True)
                                 return True
                             reason = self.t("reason_stream_end")
                 except Exception as e:
@@ -711,13 +842,14 @@ class App:
                 stalled += 1
             else:
                 stalled = 0
+                self._on_baidu_progress(qs)
             last_have = have
             if stalled >= 6:
                 self._post("log", self.t("log_stalled", count=stalled, reason=reason))
                 self._post("status", self.t("status_stalled"))
                 return False
 
-            delay = min(30, 1.5 * attempt)
+            delay = min(30, 1.5 * attempt) * (1 + 0.5 * self.risk_level)
             self._post("log", self.t("log_retry", attempt=attempt,
                                      have=human_size(have), reason=reason, delay=f"{delay:.0f}"))
             pct = min(100.0, have / expect_size * 100) if expect_size else 0
@@ -728,9 +860,40 @@ class App:
                 return False
         return False
 
+    def _workers_for(self, qs):
+        """按平台与风控状态选择分块并发数。"""
+        return self.risk_workers if isinstance(qs, baidu_dl.BaiduShare) else 8
+
+    def _on_baidu_risk(self, kind, qs):
+        """百度风控自适应：118 降级降并发，-20 强制冷却。"""
+        if not isinstance(qs, baidu_dl.BaiduShare):
+            return
+        old = self.risk_workers
+        if kind == -20:
+            self.risk_level = 3
+            self.risk_workers = 2
+            self.risk_cooldown_until = time.time() + 90
+            self._post("log", self.t("log_risk_captcha", sec=90))
+        else:
+            self.risk_118_streak += 1
+            self.risk_level = 1 if self.risk_118_streak == 1 else 2
+            self.risk_workers = 4 if self.risk_level == 1 else 2
+            if self.risk_workers != old:
+                self._post("log", self.t("log_risk_downgrade", old=old, new=self.risk_workers))
+
+    def _on_baidu_progress(self, qs, full=False):
+        """下载有进展时逐步恢复并发档位；整文件成功则直接恢复默认 8 路。"""
+        if not isinstance(qs, baidu_dl.BaiduShare):
+            return
+        self.risk_118_streak = 0
+        if self.risk_workers < 8:
+            self.risk_workers = 8 if (full or self.risk_workers >= 4) else 4
+            self.risk_level = 0 if self.risk_workers == 8 else 1
+            self._post("log", self.t("log_risk_recover", workers=self.risk_workers))
+
     def _download_parallel(self, dl, url, part, dest, have, expect_size, progress_cb,
-                           workers=8, block_size=2 * 1024 * 1024):
-        """百度 8 路 Range 分块并发写入同一 .part，返回 (完成, 原因, 是否致命)。"""
+                           workers=8, block_size=2 * 1024 * 1024, is_baidu=False):
+        """多路 Range 分块并发写入同一 .part（夸克 / 百度通用），返回 (完成, 原因, 是否致命)。"""
         import concurrent.futures
 
         # 确保 .part 存在且长度正好等于续传起点 have
@@ -773,7 +936,7 @@ class App:
                         body = r.text[:400]
                         m = re.search(r'error_code["\']?\s*[:=]\s*["\']?(\d+)', body)
                         code = m.group(1) if m else ""
-                        if code in ("31360", "31361", "31064"):
+                        if is_baidu and code in ("31360", "31361", "31064"):
                             raise Fatal(self.t("reason_http403", code=code))
                         raise RuntimeError(self.t("reason_http403", code=code))
                     if r.status_code != 206:
@@ -853,8 +1016,25 @@ class App:
         os.replace(part, dest)
         return True
 
-    def _finish(self, ok, fail, skip, out_root):
+    def _finish(self, ok, fail, skip, out_root, failed=None, out=None):
         self._set_busy(False)
+        url = self.url_var.get().strip()
+        key = os.path.normcase(os.path.abspath(out or out_root))
+        tasks = _load_tasks()
+
+        def same(t):
+            saved = t.get("out_dir") or ""
+            return (t.get("url") == url and
+                    os.path.normcase(os.path.abspath(saved)) == key)
+
+        if fail == 0:
+            tasks = [t for t in tasks if not same(t)]
+        elif failed:
+            for t in tasks:
+                if same(t):
+                    t["checked"] = failed
+                    t["updated_at"] = int(time.time())
+        _save_tasks(tasks)
         msg = self.t("msg_download_done", ok=ok, fail=fail, skip=skip, out=out_root)
         self._info_key = None
         self.info_var.set(msg)
