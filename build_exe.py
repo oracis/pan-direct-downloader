@@ -13,6 +13,7 @@ CMD = [
     "--name", "网盘直链下载器",
     "--collect-all", "playwright",
     "--hidden-import", "requests",
+    "--hidden-import", "i18n",
     "--distpath", HERE,
     "--workpath", os.path.join(HERE, "_build"),
     "--specpath", os.path.join(HERE, "_build"),

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""夸克 / 百度网盘直链下载器（GUI 版）：免客户端，夸克免登录，百度需一键登录。"""
+"""夸克 / 百度网盘直链下载器（GUI 版）：免客户端，夸克免登录，百度需一键登录；支持中 / 英双语。"""
 
 import os
 import re
@@ -8,6 +8,7 @@ import sys
 import time
 import queue
 import threading
+import argparse
 import requests
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
@@ -17,6 +18,7 @@ import quark_dl
 import baidu_dl
 import baidu_login
 from quark_dl import QuarkShare, GUEST_UA, human_size, safe_name
+from i18n import Translator, LANGUAGES, save_lang, normalize_lang
 
 # ---------------------------------------------------------------- 配色
 BG = "#f4f6fa"
@@ -31,9 +33,11 @@ ERR = "#dc2626"
 
 
 class App:
-    def __init__(self, root: tk.Tk):
+    def __init__(self, root: tk.Tk, lang: str = None):
         self.root = root
-        self.root.title("夸克 / 百度网盘直链下载器  ·  免客户端 / 支持断点续传")
+        self.tr = Translator(lang)
+        self.t = self.tr.t
+        self.root.title(self.t("app_title"))
         sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
         w = min(1180, max(900, sw - 80))
         h = min(900, max(700, sh - 80))
@@ -48,15 +52,19 @@ class App:
         self.mode = "quark"
         self.busy = False
         self.cancel = threading.Event()
+        self.logged_user = ""
+        self._info_key = "initial_info"
+        self._info_args = {}
         self.out_dir = tk.StringVar(value=os.path.join(os.path.dirname(os.path.abspath(__file__)), "downloads"))
         self.url_var = tk.StringVar()
         self.cookie_var = tk.StringVar()
-        self.login_state_var = tk.StringVar(value="未登录")
+        self.login_state_var = tk.StringVar(value=self.t("not_logged_in"))
         self.auto_retry_var = tk.BooleanVar(value=True)
         self.parallel_var = tk.BooleanVar(value=True)
         self.filter_var = tk.StringVar()
-        self.info_var = tk.StringVar(value="请先粘贴夸克或百度分享链接，点「列出文件」")
-        self.stat_var = tk.StringVar(value="未选择文件")
+        self.info_var = tk.StringVar(value=self.t("initial_info"))
+        self.stat_var = tk.StringVar(value=self.t("no_selection_stat"))
+        self.lang_var = tk.StringVar(value=LANGUAGES[self.tr.lang])
 
         self._style()
         self._build()
@@ -66,22 +74,23 @@ class App:
     def _style(self):
         s = ttk.Style()
         s.theme_use("clam")
+        F = self.tr.ui_font
         s.configure("TFrame", background=BG)
         s.configure("Card.TFrame", background=CARD, relief="flat")
-        s.configure("TLabel", background=CARD, foreground=TEXT, font=("Microsoft YaHei UI", 10))
-        s.configure("Header.TLabel", background=BG, foreground=TEXT, font=("Microsoft YaHei UI", 15, "bold"))
-        s.configure("Sub.TLabel", background=BG, foreground=MUTED, font=("Microsoft YaHei UI", 9))
-        s.configure("CardSub.TLabel", background=CARD, foreground=MUTED, font=("Microsoft YaHei UI", 9))
+        s.configure("TLabel", background=CARD, foreground=TEXT, font=(F, 10))
+        s.configure("Header.TLabel", background=BG, foreground=TEXT, font=(F, 15, "bold"))
+        s.configure("Sub.TLabel", background=BG, foreground=MUTED, font=(F, 9))
+        s.configure("CardSub.TLabel", background=CARD, foreground=MUTED, font=(F, 9))
         s.configure("TEntry", fieldbackground="#ffffff", foreground=TEXT,
                     padding=(8, 6), bordercolor=BORDER)
-        s.configure("TButton", font=("Microsoft YaHei UI", 10), padding=(10, 6))
+        s.configure("TButton", font=(F, 10), padding=(10, 6))
         s.configure("Accent.TButton", background=ACCENT, foreground="#ffffff",
-                    font=("Microsoft YaHei UI", 10, "bold"), padding=(14, 7), borderwidth=0)
+                    font=(F, 10, "bold"), padding=(14, 7), borderwidth=0)
         s.map("Accent.TButton", background=[("active", ACCENT_HOVER), ("disabled", "#93c5fd")])
         s.configure("Treeview", background=CARD, fieldbackground=CARD, foreground=TEXT,
-                    rowheight=28, font=("Microsoft YaHei UI", 10), bordercolor=BORDER)
+                    rowheight=28, font=(F, 10), bordercolor=BORDER)
         s.configure("Treeview.Heading", background="#eef2f7", foreground=TEXT,
-                    font=("Microsoft YaHei UI", 10, "bold"), relief="flat")
+                    font=(F, 10, "bold"), relief="flat")
         s.map("Treeview", background=[("selected", "#dbeafe")],
               foreground=[("selected", TEXT)])
         s.configure("Horizontal.TProgressbar", background=ACCENT, troughcolor="#e5e7eb",
@@ -93,61 +102,68 @@ class App:
         return f
 
     # ------------------------------------------------------------ 布局
-    def _build(self):
+    def _build(self, initial_log: str = ""):
         head = ttk.Frame(self.root, style="TFrame")
         head.pack(fill=tk.X, padx=16, pady=(14, 8))
-        ttk.Label(head, text="夸克 / 百度网盘直链下载器", style="Header.TLabel").pack(anchor="w")
-        ttk.Label(head, text="夸克免登录 · 百度需一键登录 · 免装网盘客户端 · 支持大文件、断点续传、勾选批量下载",
-                  style="Sub.TLabel").pack(anchor="w", pady=(2, 0))
+        head_top = ttk.Frame(head, style="TFrame")
+        head_top.pack(fill=tk.X)
+        ttk.Label(head_top, text=self.t("header_title"), style="Header.TLabel").pack(anchor="w", side=tk.LEFT)
+        lang_row = ttk.Frame(head_top, style="TFrame")
+        lang_row.pack(side=tk.RIGHT)
+        ttk.Label(lang_row, text=self.t("language"), style="Sub.TLabel").pack(side=tk.LEFT, padx=(0, 6))
+        self.lang_combo = ttk.Combobox(lang_row, textvariable=self.lang_var,
+                                       values=[LANGUAGES["zh"], LANGUAGES["en"]],
+                                       state="readonly", width=9)
+        self.lang_combo.pack(side=tk.LEFT)
+        self.lang_combo.bind("<<ComboboxSelected>>", self.on_lang_change)
+        ttk.Label(head, text=self.t("header_sub"), style="Sub.TLabel").pack(anchor="w", pady=(2, 0))
 
         # 链接卡片
         c1 = self._card(self.root)
-        ttk.Label(c1, text="分享链接").pack(anchor="w", pady=(0, 5))
+        ttk.Label(c1, text=self.t("share_link")).pack(anchor="w", pady=(0, 5))
         row = ttk.Frame(c1, style="Card.TFrame")
         row.pack(fill=tk.X)
         self.url_entry = ttk.Entry(row, textvariable=self.url_var)
         self.url_entry.pack(side=tk.LEFT, fill=tk.X, expand=True, ipady=3)
-        self.btn_list = ttk.Button(row, text="列出文件", style="Accent.TButton", command=self.on_list)
+        self.btn_list = ttk.Button(row, text=self.t("list_files"), style="Accent.TButton", command=self.on_list)
         self.btn_list.pack(side=tk.LEFT, padx=(8, 0))
         self.url_entry.bind("<Return>", lambda e: self.on_list())
-        ttk.Label(c1, text="示例：https://pan.quark.cn/s/xxxxxx?pwd=1234 或 https://pan.baidu.com/s/1xxxx?pwd=1234（提取码拼在链接后）",
+        ttk.Label(c1, text=self.t("link_example"),
                   style="CardSub.TLabel").pack(anchor="w", pady=(3, 0))
 
         # 百度登录行（常驻显示，方便先登录再贴链接）
         self.baidu_row = ttk.Frame(c1, style="Card.TFrame")
         lhead = ttk.Frame(self.baidu_row, style="Card.TFrame")
         lhead.pack(fill=tk.X, pady=(4, 2))
-        ttk.Label(lhead, text="百度登录").pack(side=tk.LEFT)
+        ttk.Label(lhead, text=self.t("baidu_login_section")).pack(side=tk.LEFT)
         ttk.Label(lhead, textvariable=self.login_state_var,
                   style="CardSub.TLabel").pack(side=tk.LEFT, padx=8)
         brow = ttk.Frame(self.baidu_row, style="Card.TFrame")
         brow.pack(fill=tk.X)
-        self.btn_baidu_login = ttk.Button(brow, text="百度登录", style="Accent.TButton",
+        self.btn_baidu_login = ttk.Button(brow, text=self.t("btn_baidu_login"), style="Accent.TButton",
                                           command=self.on_baidu_login)
         self.btn_baidu_login.pack(side=tk.LEFT, padx=(0, 8))
         ttk.Entry(brow, textvariable=self.cookie_var).pack(side=tk.LEFT, fill=tk.X, expand=True, ipady=3)
-        ttk.Button(brow, text="检测登录", command=self.on_check_cookie).pack(side=tk.LEFT, padx=(8, 0))
-        ttk.Label(self.baidu_row,
-                  text="点「百度登录」在弹出的浏览器中扫码/账密登录，自动回填并记住登录态；也可手动粘贴 Cookie",
+        ttk.Button(brow, text=self.t("check_login"), command=self.on_check_cookie).pack(side=tk.LEFT, padx=(8, 0))
+        ttk.Label(self.baidu_row, text=self.t("baidu_login_hint"),
                   style="CardSub.TLabel").pack(anchor="w", pady=(2, 0))
         self.baidu_row.pack(fill=tk.X, pady=(2, 0))
 
         # 底部固定区域先 pack（side=BOTTOM），保证「开始下载」与状态栏在任何窗口尺寸下都可见
-        # 操作卡片
         c3 = self._card(self.root, side=tk.BOTTOM)
         row = ttk.Frame(c3, style="Card.TFrame")
         row.pack(fill=tk.X)
-        ttk.Label(row, text="保存目录").pack(side=tk.LEFT)
+        ttk.Label(row, text=self.t("save_dir")).pack(side=tk.LEFT)
         ttk.Entry(row, textvariable=self.out_dir).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(8, 8), ipady=3)
-        ttk.Button(row, text="浏览…", command=self.on_browse).pack(side=tk.LEFT, padx=(0, 10))
-        self.btn_download = ttk.Button(row, text="开始下载", style="Accent.TButton", command=self.on_download)
+        ttk.Button(row, text=self.t("browse"), command=self.on_browse).pack(side=tk.LEFT, padx=(0, 10))
+        self.btn_download = ttk.Button(row, text=self.t("start_download"), style="Accent.TButton", command=self.on_download)
         self.btn_download.pack(side=tk.LEFT)
-        self.btn_cancel = ttk.Button(row, text="取消", command=self.on_cancel, state="disabled")
+        self.btn_cancel = ttk.Button(row, text=self.t("cancel"), command=self.on_cancel, state="disabled")
         self.btn_cancel.pack(side=tk.LEFT, padx=(6, 0))
 
-        ttk.Checkbutton(c3, text="自动续连（断线 / 直链过期自动刷新并接着下）",
+        ttk.Checkbutton(c3, text=self.t("auto_retry"),
                         variable=self.auto_retry_var).pack(anchor="w", pady=(6, 0))
-        ttk.Checkbutton(c3, text="百度多线程分块加速（8 路并发 Range，突破单连接限速；账号级风控仍可能限速）",
+        ttk.Checkbutton(c3, text=self.t("parallel_accel"),
                         variable=self.parallel_var).pack(anchor="w")
         self.prog = ttk.Progressbar(c3, orient="horizontal", mode="determinate")
         self.prog.pack(fill=tk.X, pady=(8, 4))
@@ -159,29 +175,31 @@ class App:
         self.log = tk.Text(c4, height=4, bg="#fafbfc", fg=TEXT, relief="flat",
                            font=("Consolas", 9), state="disabled", wrap="word")
         self.log.pack(fill=tk.BOTH, expand=True)
+        if initial_log:
+            self._log(initial_log.rstrip("\n"))
 
         # 文件列表卡片（最后 pack，独占剩余空间并随窗口缩放）
         c2 = ttk.Frame(self.root, style="Card.TFrame", padding=12)
         c2.pack(side=tk.TOP, fill=tk.BOTH, expand=True, padx=16, pady=(0, 10))
         bar = ttk.Frame(c2, style="Card.TFrame")
         bar.pack(fill=tk.X, pady=(0, 8))
-        ttk.Label(bar, text="文件列表", style="TLabel").pack(side=tk.LEFT)
+        ttk.Label(bar, text=self.t("file_list"), style="TLabel").pack(side=tk.LEFT)
         ttk.Label(bar, textvariable=self.stat_var, style="CardSub.TLabel").pack(side=tk.LEFT, padx=12)
-        ttk.Button(bar, text="全选", command=lambda: self.on_select_all(True)).pack(side=tk.RIGHT, padx=(5, 0))
-        ttk.Button(bar, text="全不选", command=lambda: self.on_select_all(False)).pack(side=tk.RIGHT, padx=5)
+        ttk.Button(bar, text=self.t("select_all"), command=lambda: self.on_select_all(True)).pack(side=tk.RIGHT, padx=(5, 0))
+        ttk.Button(bar, text=self.t("select_none"), command=lambda: self.on_select_all(False)).pack(side=tk.RIGHT, padx=5)
         self.filter_entry = ttk.Entry(bar, textvariable=self.filter_var, width=18)
         self.filter_entry.pack(side=tk.RIGHT, padx=5)
         self.filter_entry.bind("<KeyRelease>", lambda e: self._refresh_tree())
-        ttk.Label(bar, text="筛选:", style="CardSub.TLabel").pack(side=tk.RIGHT)
+        ttk.Label(bar, text=self.t("filter"), style="CardSub.TLabel").pack(side=tk.RIGHT)
 
         wrap = ttk.Frame(c2, style="Card.TFrame")
         wrap.pack(fill=tk.BOTH, expand=True)
         self.tree = ttk.Treeview(wrap, columns=("sel", "name", "size", "kind"),
                                  show="headings", selectmode="browse")
-        self.tree.heading("sel", text="选")
-        self.tree.heading("name", text="文件名 / 路径")
-        self.tree.heading("size", text="大小")
-        self.tree.heading("kind", text="类型")
+        self.tree.heading("sel", text=self.t("col_sel"))
+        self.tree.heading("name", text=self.t("col_name"))
+        self.tree.heading("size", text=self.t("col_size"))
+        self.tree.heading("kind", text=self.t("col_kind"))
         self.tree.column("sel", width=42, anchor=tk.CENTER, stretch=False)
         self.tree.column("name", width=620, anchor=tk.W)
         self.tree.column("size", width=100, anchor=tk.E, stretch=False)
@@ -192,6 +210,43 @@ class App:
         vsb.pack(side=tk.RIGHT, fill=tk.Y)
         self.tree.bind("<Button-1>", self.on_tree_click)
         self.tree.bind("<Double-1>", self.on_tree_click)
+
+    # ------------------------------------------------------------ 语言切换
+    def on_lang_change(self, _event=None):
+        code = "en" if self.lang_var.get() == LANGUAGES["en"] else "zh"
+        if code == self.tr.lang:
+            return
+        self.tr.set_lang(code)
+        save_lang(code)
+        self.root.after(40, self._rebuild_ui)
+
+    def _rebuild_ui(self):
+        """保留输入内容、勾选状态与日志，重建界面以刷新全部文案。"""
+        old_log = ""
+        try:
+            old_log = self.log.get("1.0", tk.END)
+        except Exception:
+            pass
+        old_info = self.info_var.get()
+        key, args = self._info_key, self._info_args
+        for w in self.root.winfo_children():
+            w.destroy()
+        self.root.title(self.t("app_title"))
+        self._style()
+        self._build(initial_log="\n".join(self.tr.backend(line) for line in old_log.splitlines()))
+        self._set_busy(self.busy)
+        self._refresh_tree()
+        if key:
+            self.info_var.set(self.t(key, **args))
+        else:
+            self.info_var.set(self.tr.backend(old_info))
+        self.login_state_var.set(
+            self.t("logged_in_as", name=self.logged_user) if self.logged_user else self.t("not_logged_in"))
+
+    def _set_info(self, key: str, **kwargs):
+        self._info_key = key
+        self._info_args = kwargs
+        self.info_var.set(self.t(key, **kwargs))
 
     # ------------------------------------------------------------ 日志
     def _log(self, text: str):
@@ -208,53 +263,56 @@ class App:
             while True:
                 kind, args = self.q.get_nowait()
                 if kind == "log":
-                    self._log(args[0])
+                    self._log(self.tr.backend(args[0]))
                 elif kind == "files":
                     self._show_entries(args[0], args[1], args[2])
                     self._set_busy(False)
-                elif kind == "info":
-                    self.info_var.set(args[0])
-                elif kind == "status":
-                    self.info_var.set(args[0])
+                elif kind in ("info", "status", "login_status"):
+                    self._info_key = None
+                    self.info_var.set(self.tr.backend(args[0]))
+                    if kind == "login_status":
+                        self._log("[i] " + self.tr.backend(args[0]))
                 elif kind == "progress":
+                    self._info_key = None
                     self.prog["value"] = args[0]
-                    self.info_var.set(args[1])
+                    self.info_var.set(self.tr.backend(args[1]))
                 elif kind == "alert":
                     self._set_busy(False)
-                    messagebox.showerror("读取失败", args[0])
+                    messagebox.showerror(self.t("dlg_read_failed"), self.tr.backend(args[0]))
                 elif kind == "cookie_result":
                     ok, name = args
                     if ok:
-                        self.login_state_var.set("已登录：" + name)
-                        messagebox.showinfo("百度登录检测", f"Cookie 有效，已登录：{name}")
+                        self.logged_user = name
+                        self.login_state_var.set(self.t("logged_in_as", name=name))
+                        messagebox.showinfo(self.t("dlg_baidu_check"), self.t("msg_cookie_valid", name=name))
                     else:
-                        self.login_state_var.set("未登录")
-                        messagebox.showerror("百度登录检测", name)
-                elif kind == "login_status":
-                    self.info_var.set(args[0])
-                    self._log("[i] " + args[0])
+                        self.logged_user = ""
+                        self.login_state_var.set(self.t("not_logged_in"))
+                        messagebox.showerror(self.t("dlg_baidu_check"), self.tr.backend(name))
                 elif kind == "login_state":
-                    self.login_state_var.set(args[0])
+                    self.login_state_var.set(self.tr.backend(args[0]))
                 elif kind == "login_result":
                     ok, name = args
                     self.btn_baidu_login.configure(state="normal")
                     if ok:
                         self.cookie_var.set(ok)
-                        self.login_state_var.set("已登录：" + name)
-                        self.info_var.set(f"百度已登录：{name}，可直接勾选文件下载")
-                        self._log(f"[OK] 百度登录成功：{name}，登录态已自动回填并保存")
-                        messagebox.showinfo("百度登录", f"登录成功：{name}\n现在可直接勾选文件并点「开始下载」。")
+                        self.logged_user = name
+                        self.login_state_var.set(self.t("logged_in_as", name=name))
+                        self._set_info("msg_login_ok_info", name=name)
+                        self._log(self.t("msg_login_ok_log", name=name))
+                        messagebox.showinfo(self.t("dlg_baidu_login"), self.t("msg_login_ok_dialog", name=name))
                     else:
-                        self.info_var.set("百度登录未完成")
-                        self._log(f"[ERROR] 百度登录：{name}")
-                        messagebox.showwarning("百度登录", name)
+                        self._set_info("msg_login_not_done")
+                        self._log(self.t("msg_login_error_log", reason=self.tr.backend(name)))
+                        messagebox.showwarning(self.t("dlg_baidu_login"), self.tr.backend(name))
                 elif kind == "cookie_autofill":
                     ck, name = args
                     if ck and not self.cookie_var.get().strip():
                         self.cookie_var.set(ck)
-                        self.login_state_var.set("已登录：" + name)
-                        self.info_var.set(f"已自动恢复百度登录态：{name}")
-                        self._log(f"[OK] 已自动恢复本地百度登录态：{name}")
+                        self.logged_user = name
+                        self.login_state_var.set(self.t("logged_in_as", name=name))
+                        self._set_info("msg_autofill_info", name=name)
+                        self._log(self.t("msg_autofill_log", name=name))
                 elif kind == "done":
                     self._finish(*args)
         except queue.Empty:
@@ -267,17 +325,17 @@ class App:
             return
         url = self.url_var.get().strip()
         if not url:
-            messagebox.showwarning("提示", "请先粘贴夸克或百度分享链接")
+            messagebox.showwarning(self.t("dlg_tip"), self.t("msg_paste_url"))
             return
         is_baidu = "pan.baidu.com" in url
         is_quark = "pan.quark.cn" in url
         if not (is_baidu or is_quark):
-            messagebox.showerror("链接不对", "仅支持夸克（pan.quark.cn）和百度（pan.baidu.com）分享链接。")
+            messagebox.showerror(self.t("dlg_link_invalid"), self.t("msg_only_supported"))
             return
         self.mode = "baidu" if is_baidu else "quark"
         self._set_busy(True)
-        self.info_var.set("正在获取分享文件，请稍候…")
-        self._log(f"\n>>> 读取分享：{url}")
+        self._set_info("msg_loading")
+        self._log(self.t("msg_read_share", url=url))
         if is_baidu:
             threading.Thread(target=self._worker_list_baidu,
                              args=(url, self.cookie_var.get().strip()), daemon=True).start()
@@ -287,8 +345,8 @@ class App:
     def on_baidu_login(self):
         """弹出浏览器完成百度登录，自动取回 Cookie 并保存登录态。"""
         self.btn_baidu_login.configure(state="disabled")
-        self._log("\n>>> 打开百度登录窗口…")
-        self.info_var.set("正在打开百度登录窗口，请在弹出的浏览器中扫码或输入账号密码…")
+        self._log("\n>>> " + self.t("btn_baidu_login") + "…")
+        self._set_info("msg_opening_browser")
         threading.Thread(target=self._worker_baidu_login, daemon=True).start()
 
     def _worker_baidu_login(self):
@@ -299,20 +357,20 @@ class App:
             )
             self._post("login_result", ck, who)
         except Exception as e:
-            self._post("login_result", None, f"登录异常：{str(e)[:160]}")
+            self._post("login_result", None, f"Login error: {str(e)[:160]}")
 
     def on_check_cookie(self):
         cookie = self.cookie_var.get().strip()
         if not cookie:
-            messagebox.showwarning("提示", "请先点「百度登录」或手动粘贴百度 Cookie")
+            messagebox.showwarning(self.t("dlg_tip"), self.t("msg_need_cookie"))
             return
-        self._log("\n>>> 检测百度登录状态…")
+        self._log("\n>>> " + self.t("check_login") + "…")
         threading.Thread(target=self._worker_check_cookie, args=(cookie,), daemon=True).start()
 
     def _worker_check_cookie(self, cookie):
         b = baidu_dl.BaiduShare("https://pan.baidu.com/s/1placeholder", cookie)
         ok, name = b.check_login()
-        self._post("log", f"[{'OK' if ok else 'ERROR'}] 百度登录：{name}")
+        self._post("log", self.t("msg_cookie_check_log", tag="OK" if ok else "ERROR", name=name))
         self._post("cookie_result", ok, name)
 
     def _worker_list(self, url):
@@ -322,11 +380,13 @@ class App:
             items = qs.tree()
             self.share = qs
             self._post("files", items, qs.title, qs.author)
-            self._post("log", f"[OK] 分享标题：{qs.title or '(无)'}  分享者：{qs.author or '(匿名)'}  共 {len(items)} 项")
-            self._post("info", f"已列出 {len(items)} 项，勾选要下载的文件后点「开始下载」")
+            self._post("log", self.t("msg_share_title",
+                                     title=qs.title or "(none)", author=qs.author or "(anonymous)",
+                                     count=len(items)))
+            self._post("info", self.t("msg_listed", count=len(items)))
         except Exception as e:
             self._post("log", f"[ERROR] {e}")
-            self._post("info", "读取失败，请检查链接和提取码")
+            self._post("info", self.t("msg_read_fail"))
             self._post("alert", str(e))
 
     def _worker_list_baidu(self, url, cookie):
@@ -344,28 +404,29 @@ class App:
             if cookie:
                 b = baidu_dl.BaiduShare(url, cookie)
                 ok, name = b.check_login()
-                self._post("log", f"[i] 百度登录状态：{'已登录 ' + name if ok else name}")
+                state = self.t("msg_baidu_logged_ok", name=name) if ok else name
+                self._post("log", self.t("msg_baidu_state", state=state))
                 if ok:
-                    self._post("login_state", "已登录：" + name)
+                    self._post("login_state", self.t("logged_in_as", name=name))
                     try:
                         items = b.tree()
                     except Exception as e:
-                        self._post("log", f"[!] 登录态列目录失败（{str(e)[:100]}），改用游客态重试")
+                        self._post("log", self.t("msg_login_dir_fail", err=str(e)[:100]))
                 else:
-                    self._post("login_state", "未登录")
-                    self._post("log", "[!] Cookie 无效或已过期，改用游客态列出文件；下载前请点「百度登录」")
+                    self._post("login_state", self.t("not_logged_in"))
+                    self._post("log", self.t("msg_cookie_expired"))
             else:
-                self._post("log", "[i] 未登录：可列出文件，下载前请点「百度登录」")
+                self._post("log", self.t("msg_guest_list"))
             if items is None:
                 b = baidu_dl.BaiduShare(url, "")
                 items = b.tree()
             self.share = b
             self._post("files", items, b.title, "")
-            self._post("log", f"[OK] 分享标题：{b.title or '(无)'}  共 {len(items)} 项")
-            self._post("info", f"已列出 {len(items)} 项，勾选要下载的文件后点「开始下载」")
+            self._post("log", self.t("msg_share_title_baidu", title=b.title or "(none)", count=len(items)))
+            self._post("info", self.t("msg_listed", count=len(items)))
         except Exception as e:
             self._post("log", f"[ERROR] {e}")
-            self._post("info", "读取失败，请检查链接和提取码")
+            self._post("info", self.t("msg_read_fail"))
             self._post("alert", str(e))
 
     def _show_entries(self, items, title, author):
@@ -379,22 +440,20 @@ class App:
     def _refresh_tree(self):
         self.tree.delete(*self.tree.get_children())
         kw = self.filter_var.get().strip().lower()
-        visible = 0
         for e in self.entries:
             if kw and kw not in e["path"].lower():
                 continue
             mark = "☑" if e["path"] in self.checked else "☐"
             size = "" if e["is_dir"] else human_size(e["size"])
-            kind = "文件夹" if e["is_dir"] else "文件"
+            kind = self.t("kind_dir") if e["is_dir"] else self.t("kind_file")
             self.tree.insert("", tk.END, iid=e["path"],
                              values=(mark, e["path"], size, kind))
-            visible += 1
         self._update_stat()
 
     def _update_stat(self):
         files = [e for e in self.entries if not e["is_dir"] and e["path"] in self.checked]
         total = sum(e["size"] for e in files)
-        self.stat_var.set(f"已选 {len(files)} 个文件 / {human_size(total)}")
+        self.stat_var.set(self.t("selected_stat", count=len(files), size=human_size(total)))
 
     def on_tree_click(self, event):
         if self.tree.identify_region(event.x, event.y) != "cell":
@@ -430,7 +489,7 @@ class App:
         self._refresh_tree()
 
     def on_browse(self):
-        d = filedialog.askdirectory(initialdir=self.out_dir.get() or None, title="选择保存目录")
+        d = filedialog.askdirectory(initialdir=self.out_dir.get() or None, title=self.t("dlg_choose_dir"))
         if d:
             self.out_dir.set(d)
 
@@ -443,35 +502,34 @@ class App:
 
     def on_cancel(self):
         self.cancel.set()
-        self.info_var.set("正在取消…")
+        self._set_info("msg_cancelling")
 
     def on_download(self):
         if self.busy:
             return
         if not self.share:
-            messagebox.showwarning("提示", "请先点「列出文件」")
+            messagebox.showwarning(self.t("dlg_tip"), self.t("msg_list_first"))
             return
         if self.mode == "baidu":
             ck = self.cookie_var.get().strip()
             if not ck:
-                messagebox.showwarning("需要百度登录",
-                                       "百度网盘下载需要登录。\n请点上方「百度登录」在弹出的浏览器中登录，成功后会自动回填，再点「开始下载」。")
+                messagebox.showwarning(self.t("dlg_need_baidu_login"), self.t("msg_baidu_login_needed_body"))
                 return
             if ck != getattr(self.share, "cookie_str", ""):
                 self.share.cookie_str = ck
                 self.share.session.cookies.update(baidu_dl.parse_cookie(ck))
         picked = [e for e in self.entries if not e["is_dir"] and e["path"] in self.checked]
         if not picked:
-            messagebox.showwarning("提示", "请至少勾选一个文件")
+            messagebox.showwarning(self.t("dlg_tip"), self.t("msg_pick_one"))
             return
         out = self.out_dir.get().strip()
         if not out:
-            messagebox.showwarning("提示", "请选择保存目录")
+            messagebox.showwarning(self.t("dlg_tip"), self.t("msg_choose_dir"))
             return
         self.cancel.clear()
         self._set_busy(True)
         self.prog["value"] = 0
-        self._log(f"\n>>> 开始下载 {len(picked)} 个文件 -> {out}")
+        self._log(self.t("msg_start_download", count=len(picked), out=out))
         threading.Thread(target=self._worker_download, args=(picked, out), daemon=True).start()
 
     def _worker_download(self, picked, out_root):
@@ -484,7 +542,7 @@ class App:
 
         for idx, e in enumerate(picked, 1):
             if self.cancel.is_set():
-                self._post("log", "[i] 已取消")
+                self._post("log", self.t("log_cancelled"))
                 break
             rel = e["path"]
             dest = os.path.join(out_root, *[safe_name(p) for p in rel.split("/")])
@@ -493,7 +551,7 @@ class App:
             self._post("log", f"[{idx}/{len(picked)}] {rel}")
 
             if os.path.exists(dest) and os.path.getsize(dest) == e["size"]:
-                self._post("log", "    [跳过] 文件已存在")
+                self._post("log", self.t("log_skip"))
                 done_map[e["fid"]] = dest
                 skip += 1
                 done_bytes += e["size"]
@@ -504,7 +562,7 @@ class App:
                 os.makedirs(os.path.dirname(dest), exist_ok=True)
                 import shutil
                 shutil.copyfile(dup, dest)
-                self._post("log", "    [复制] 复用已下同名文件")
+                self._post("log", self.t("log_copy"))
                 done_map[e["fid"]] = dest
                 skip += 1
                 done_bytes += e["size"]
@@ -534,10 +592,10 @@ class App:
                 done_map[e["fid"]] = dest
                 ok += 1
                 done_bytes += e["size"]
-                self._post("log", f"    [OK] {human_size(e['size'])} -> {dest}")
+                self._post("log", self.t("log_ok_file", size=human_size(e["size"]), dest=dest))
             else:
                 fail += 1
-                self._post("log", "    [失败] 下载未完成（可重新点「开始下载」续传）")
+                self._post("log", self.t("log_fail_file"))
 
         self._post("done", ok, fail, skip, out_root)
 
@@ -576,12 +634,13 @@ class App:
                 url = qs.get_direct_url(entry["fid"], entry["tok"])
             except Exception as ex:
                 msg = str(ex)
-                if any(k in msg for k in ("41006", "分享不存在", "Cookie", "未登录", "errno=-20", "验证码")):
-                    self._post("log", f"    [停止] 取直链被拒绝：{msg[:160]}")
-                    self._post("status", f"百度风控：{msg[:130]}")
+                if any(k in msg for k in ("41006", "分享不存在", "Share does not exist", "Cookie",
+                                          "未登录", "Not logged in", "errno=-20", "验证码", "CAPTCHA")):
+                    self._post("log", self.t("msg_stop_direct", msg=msg[:160]))
+                    self._post("status", self.t("status_risk", msg=msg[:130]))
                     return False
                 url = None
-                reason = f"取直链失败：{msg[:100]}"
+                reason = self.t("reason_get_direct", msg=msg[:100])
             else:
                 reason = ""
             if isinstance(qs, baidu_dl.BaiduShare):
@@ -594,8 +653,8 @@ class App:
                     return True
                 have = os.path.getsize(part) if os.path.exists(part) else 0
                 if fatal:
-                    self._post("log", f"    [停止] {reason}：百度服务端拒绝直链下载，可能需转存到自己的网盘或开通 SVIP")
-                    self._post("status", f"百度拒绝直链下载（{reason}）：需转存到网盘或开通 SVIP")
+                    self._post("log", self.t("msg_refused_direct", reason=reason))
+                    self._post("status", self.t("status_refused_direct", reason=reason))
                     return False
 
             if url:
@@ -611,16 +670,16 @@ class App:
                                 r2.raise_for_status()
                                 if self._write_stream(r2, part, dest, 0, "wb", expect_size, progress_cb):
                                     return True
-                            reason = "服务端不支持续传，改为从头下载"
+                            reason = self.t("reason_no_resume")
                         else:
                             if r.status_code == 403:
                                 body = r.text[:400]
                                 m = re.search(r'error_code["\']?\s*[:=]\s*["\']?(\d+)', body)
                                 code = m.group(1) if m else ""
-                                reason = "HTTP 403" + (f" (error_code {code})" if code else "")
+                                reason = self.t("reason_http403", code=code)
                                 if isinstance(qs, baidu_dl.BaiduShare) and code in ("31360", "31361", "31064"):
-                                    self._post("log", f"    [停止] {reason}：百度服务端拒绝直链下载，可能需转存到自己的网盘或开通 SVIP")
-                                    self._post("status", f"百度拒绝直链下载（{reason}）：需转存到网盘或开通 SVIP")
+                                    self._post("log", self.t("msg_refused_direct", reason=reason))
+                                    self._post("status", self.t("status_refused_direct", reason=reason))
                                     return False
                             r.raise_for_status()
                             cr = r.headers.get("Content-Range", "")
@@ -637,7 +696,7 @@ class App:
                                 mode = "ab" if start > 0 else "wb"
                             if self._write_stream(r, part, dest, start, mode, expect_size, progress_cb):
                                 return True
-                            reason = "数据流提前结束"
+                            reason = self.t("reason_stream_end")
                 except Exception as e:
                     reason = str(e)[:120]
 
@@ -651,15 +710,17 @@ class App:
                 stalled = 0
             last_have = have
             if stalled >= 6:
-                self._post("log", f"    [停止] 连续 {stalled} 次无进展：{reason}")
-                self._post("status", "下载停滞，请更新百度 Cookie 或重新点「列出文件」后再试")
+                self._post("log", self.t("log_stalled", count=stalled, reason=reason))
+                self._post("status", self.t("status_stalled"))
                 return False
 
             delay = min(30, 1.5 * attempt)
-            self._post("log", f"    [续连 {attempt}] 已下 {human_size(have)}，{reason}，{delay:.0f}s 后重试")
+            self._post("log", self.t("log_retry", attempt=attempt,
+                                     have=human_size(have), reason=reason, delay=f"{delay:.0f}"))
             pct = min(100.0, have / expect_size * 100) if expect_size else 0
-            self._post("progress", pct,
-                       f"自动续连（第 {attempt} 次）：已下 {human_size(have)} · {reason[:110]} · {delay:.0f}s 后重试")
+            self._post("progress", pct, self.t("status_retry", attempt=attempt,
+                                               have=human_size(have), reason=reason[:110],
+                                               delay=f"{delay:.0f}"))
             if self.cancel.wait(delay):
                 return False
         return False
@@ -710,16 +771,16 @@ class App:
                         m = re.search(r'error_code["\']?\s*[:=]\s*["\']?(\d+)', body)
                         code = m.group(1) if m else ""
                         if code in ("31360", "31361", "31064"):
-                            raise Fatal(f"HTTP 403 (error_code {code})")
-                        raise RuntimeError(f"HTTP 403" + (f" (error_code {code})" if code else ""))
+                            raise Fatal(self.t("reason_http403", code=code))
+                        raise RuntimeError(self.t("reason_http403", code=code))
                     if r.status_code != 206:
                         if r.status_code == 200:
                             fallback[0] = True
-                        raise RuntimeError(f"分块请求返回 HTTP {r.status_code}")
+                        raise RuntimeError(self.t("reason_chunk_http", code=r.status_code))
                     cr = r.headers.get("Content-Range", "").strip()
                     m = re.match(r"bytes\s+(\d+)-", cr)
                     if not m or int(m.group(1)) != st:
-                        raise RuntimeError("Content-Range 与请求区间不符")
+                        raise RuntimeError(self.t("reason_chunk_range"))
                     with open(part, "r+b") as f:
                         f.seek(st)
                         for ch in r.iter_content(quark_dl.CHUNK):
@@ -767,7 +828,7 @@ class App:
         if k == len(blocks) and keep == expect_size:
             os.replace(part, dest)
             return True, "", False
-        return False, reason[0] or f"分块中断，已保留 {human_size(keep)}", False
+        return False, reason[0] or self.t("reason_partial", size=human_size(keep)), False
 
     def _write_stream(self, resp, part, dest, start, mode, expect_size, progress_cb):
         written = start
@@ -791,16 +852,21 @@ class App:
 
     def _finish(self, ok, fail, skip, out_root):
         self._set_busy(False)
-        msg = f"完成：成功 {ok}，失败 {fail}，跳过 {skip}  ·  保存目录：{out_root}"
+        msg = self.t("msg_download_done", ok=ok, fail=fail, skip=skip, out=out_root)
+        self._info_key = None
         self.info_var.set(msg)
         self._log("[DONE] " + msg)
         self.prog["value"] = 100.0 if ok or skip else 0
-        messagebox.showinfo("下载完成", msg)
+        messagebox.showinfo(self.t("dlg_download_done"), msg)
 
 
-def main():
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="Quark / Baidu Netdisk Direct Downloader (GUI)")
+    parser.add_argument("--lang", default=None, help="Interface language: zh or en (default: auto-detect)")
+    args = parser.parse_args(argv)
+    lang = normalize_lang(args.lang) or None
     root = tk.Tk()
-    App(root)
+    App(root, lang=lang)
     root.mainloop()
 
 

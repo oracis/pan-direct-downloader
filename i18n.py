@@ -1,0 +1,329 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""夸克 / 百度网盘直链下载器国际化（zh / en）。
+
+语言选择优先级：环境变量 PAN_DL_LANG > 本地偏好文件 > 系统 UI 语言 > 中文。
+偏好文件保存在用户主目录 ~/.pan_direct_downloader/lang.json，不随仓库分发。
+"""
+
+import json
+import locale
+import os
+import re
+
+LANGUAGES = {"zh": "中文", "en": "English"}
+DEFAULT_LANG = "zh"
+PREF_PATH = os.path.join(os.path.expanduser("~"), ".pan_direct_downloader", "lang.json")
+
+STRINGS = {
+    "zh": {
+        "app_title": "夸克 / 百度网盘直链下载器  ·  免客户端 / 支持断点续传",
+        "header_title": "夸克 / 百度网盘直链下载器",
+        "header_sub": "夸克免登录 · 百度需一键登录 · 免装网盘客户端 · 支持大文件、断点续传、勾选批量下载",
+        "language": "语言",
+        "share_link": "分享链接",
+        "list_files": "列出文件",
+        "link_example": "示例：https://pan.quark.cn/s/xxxxxx?pwd=1234 或 https://pan.baidu.com/s/1xxxx?pwd=1234（提取码拼在链接后）",
+        "baidu_login_section": "百度登录",
+        "not_logged_in": "未登录",
+        "logged_in_as": "已登录：{name}",
+        "btn_baidu_login": "百度登录",
+        "check_login": "检测登录",
+        "baidu_login_hint": "点「百度登录」在弹出的浏览器中扫码/账密登录，自动回填并记住登录态；也可手动粘贴 Cookie",
+        "save_dir": "保存目录",
+        "browse": "浏览…",
+        "start_download": "开始下载",
+        "cancel": "取消",
+        "auto_retry": "自动续连（断线 / 直链过期自动刷新并接着下）",
+        "parallel_accel": "百度多线程分块加速（8 路并发 Range，突破单连接限速；账号级风控仍可能限速）",
+        "file_list": "文件列表",
+        "select_all": "全选",
+        "select_none": "全不选",
+        "filter": "筛选:",
+        "col_sel": "选",
+        "col_name": "文件名 / 路径",
+        "col_size": "大小",
+        "col_kind": "类型",
+        "kind_dir": "文件夹",
+        "kind_file": "文件",
+        "selected_stat": "已选 {count} 个文件 / {size}",
+        "no_selection_stat": "未选择文件",
+        "initial_info": "请先粘贴夸克或百度分享链接，点「列出文件」",
+        "dlg_tip": "提示",
+        "dlg_link_invalid": "链接不对",
+        "dlg_need_baidu_login": "需要百度登录",
+        "dlg_read_failed": "读取失败",
+        "dlg_baidu_check": "百度登录检测",
+        "dlg_baidu_login": "百度登录",
+        "dlg_download_done": "下载完成",
+        "dlg_choose_dir": "选择保存目录",
+        "msg_paste_url": "请先粘贴夸克或百度分享链接",
+        "msg_only_supported": "仅支持夸克（pan.quark.cn）和百度（pan.baidu.com）分享链接。",
+        "msg_loading": "正在获取分享文件，请稍候…",
+        "msg_listed": "已列出 {count} 项，勾选要下载的文件后点「开始下载」",
+        "msg_read_fail": "读取失败，请检查链接和提取码",
+        "msg_opening_browser": "正在打开百度登录窗口，请在弹出的浏览器中扫码或输入账号密码…",
+        "msg_need_cookie": "请先点「百度登录」或手动粘贴百度 Cookie",
+        "msg_list_first": "请先点「列出文件」",
+        "msg_baidu_login_needed_body": "百度网盘下载需要登录。\n请点上方「百度登录」在弹出的浏览器中登录，成功后会自动回填，再点「开始下载」。",
+        "msg_pick_one": "请至少勾选一个文件",
+        "msg_choose_dir": "请选择保存目录",
+        "msg_cancelling": "正在取消…",
+        "msg_download_done": "完成：成功 {ok}，失败 {fail}，跳过 {skip}  ·  保存目录：{out}",
+        "msg_login_ok_info": "百度已登录：{name}，可直接勾选文件下载",
+        "msg_login_ok_log": "[OK] 百度登录成功：{name}，登录态已自动回填并保存",
+        "msg_login_ok_dialog": "登录成功：{name}\n现在可直接勾选文件并点「开始下载」。",
+        "msg_login_not_done": "百度登录未完成",
+        "msg_login_error_log": "[ERROR] 百度登录：{reason}",
+        "msg_autofill_info": "已自动恢复百度登录态：{name}",
+        "msg_autofill_log": "[OK] 已自动恢复本地百度登录态：{name}",
+        "msg_cookie_check_log": "[{tag}] 百度登录：{name}",
+        "msg_cookie_valid": "Cookie 有效，已登录：{name}",
+        "msg_read_share": "\n>>> 读取分享：{url}",
+        "msg_share_title": "[OK] 分享标题：{title}  分享者：{author}  共 {count} 项",
+        "msg_share_title_baidu": "[OK] 分享标题：{title}  共 {count} 项",
+        "msg_baidu_state": "[i] 百度登录状态：{state}",
+        "msg_baidu_logged_ok": "已登录 {name}",
+        "msg_login_dir_fail": "[!] 登录态列目录失败（{err}），改用游客态重试",
+        "msg_cookie_expired": "[!] Cookie 无效或已过期，改用游客态列出文件；下载前请点「百度登录」",
+        "msg_guest_list": "[i] 未登录：可列出文件，下载前请点「百度登录」",
+        "msg_start_download": "\n>>> 开始下载 {count} 个文件 -> {out}",
+        "log_cancelled": "[i] 已取消",
+        "log_skip": "    [跳过] 文件已存在",
+        "log_copy": "    [复制] 复用已下同名文件",
+        "log_ok_file": "    [OK] {size} -> {dest}",
+        "log_fail_file": "    [失败] 下载未完成（可重新点「开始下载」续传）",
+        "msg_stop_direct": "    [停止] 取直链被拒绝：{msg}",
+        "status_risk": "百度风控：{msg}",
+        "msg_refused_direct": "    [停止] {reason}：百度服务端拒绝直链下载，可能需转存到自己的网盘或开通 SVIP",
+        "status_refused_direct": "百度拒绝直链下载（{reason}）：需转存到网盘或开通 SVIP",
+        "reason_get_direct": "取直链失败：{msg}",
+        "reason_no_resume": "服务端不支持续传，改为从头下载",
+        "reason_stream_end": "数据流提前结束",
+        "log_stalled": "    [停止] 连续 {count} 次无进展：{reason}",
+        "status_stalled": "下载停滞，请更新百度 Cookie 或重新点「列出文件」后再试",
+        "log_retry": "    [续连 {attempt}] 已下 {have}，{reason}，{delay}s 后重试",
+        "status_retry": "自动续连（第 {attempt} 次）：已下 {have} · {reason} · {delay}s 后重试",
+        "reason_partial": "分块中断，已保留 {size}",
+        "reason_chunk_range": "Content-Range 与请求区间不符",
+        "reason_chunk_http": "分块请求返回 HTTP {code}",
+        "reason_http403": "HTTP 403 (error_code {code})",
+        "reason_range_mismatch": "Content-Range 与请求区间不符",
+    },
+    "en": {
+        "app_title": "Quark / Baidu Netdisk Direct Downloader  ·  No Client / Resumable",
+        "header_title": "Quark / Baidu Netdisk Direct Downloader",
+        "header_sub": "Quark: no login · Baidu: one-click login · No netdisk client required · Large files, resume, batch selection",
+        "language": "Language",
+        "share_link": "Share URL",
+        "list_files": "List Files",
+        "link_example": "Examples: https://pan.quark.cn/s/xxxxxx?pwd=1234 or https://pan.baidu.com/s/1xxxx?pwd=1234 (append the access code to the URL)",
+        "baidu_login_section": "Baidu Login",
+        "not_logged_in": "Not logged in",
+        "logged_in_as": "Logged in as: {name}",
+        "btn_baidu_login": "Baidu Login",
+        "check_login": "Check Login",
+        "baidu_login_hint": "Click \"Baidu Login\" to scan the QR code or sign in with your account in the browser; the cookie is filled in and remembered automatically. You can also paste a Cookie manually.",
+        "save_dir": "Save to",
+        "browse": "Browse…",
+        "start_download": "Start Download",
+        "cancel": "Cancel",
+        "auto_retry": "Auto-reconnect (refresh expired link / broken connection and resume automatically)",
+        "parallel_accel": "Baidu 8-thread chunked download (concurrent Range requests to beat per-connection throttling; account-level limits may still apply)",
+        "file_list": "File List",
+        "select_all": "Select All",
+        "select_none": "Clear",
+        "filter": "Filter:",
+        "col_sel": "Sel",
+        "col_name": "Name / Path",
+        "col_size": "Size",
+        "col_kind": "Type",
+        "kind_dir": "Folder",
+        "kind_file": "File",
+        "selected_stat": "{count} file(s) selected / {size}",
+        "no_selection_stat": "No files selected",
+        "initial_info": "Paste a Quark or Baidu share URL above, then click \"List Files\"",
+        "dlg_tip": "Notice",
+        "dlg_link_invalid": "Invalid URL",
+        "dlg_need_baidu_login": "Baidu Login Required",
+        "dlg_read_failed": "Failed to Load",
+        "dlg_baidu_check": "Baidu Login Check",
+        "dlg_baidu_login": "Baidu Login",
+        "dlg_download_done": "Download Finished",
+        "dlg_choose_dir": "Choose Save Folder",
+        "msg_paste_url": "Please paste a Quark or Baidu share URL first",
+        "msg_only_supported": "Only Quark (pan.quark.cn) and Baidu (pan.baidu.com) share URLs are supported.",
+        "msg_loading": "Loading share file list, please wait…",
+        "msg_listed": "Listed {count} item(s). Select the files to download and click \"Start Download\"",
+        "msg_read_fail": "Failed to load the share. Check the URL and access code.",
+        "msg_opening_browser": "Opening the Baidu login window. Scan the QR code or enter your credentials in the browser…",
+        "msg_need_cookie": "Click \"Baidu Login\" first or paste a Baidu Cookie manually",
+        "msg_list_first": "Click \"List Files\" first",
+        "msg_baidu_login_needed_body": "Downloading from Baidu requires login.\nClick \"Baidu Login\" above and sign in via the browser; the cookie is filled in automatically, then click \"Start Download\".",
+        "msg_pick_one": "Select at least one file",
+        "msg_choose_dir": "Choose a save folder",
+        "msg_cancelling": "Cancelling…",
+        "msg_download_done": "Finished: {ok} succeeded, {fail} failed, {skip} skipped  ·  Save to: {out}",
+        "msg_login_ok_info": "Baidu logged in as {name}; you can select files and download now",
+        "msg_login_ok_log": "[OK] Baidu login succeeded: {name}; cookie saved and filled in",
+        "msg_login_ok_dialog": "Logged in as: {name}\nYou can now select files and click \"Start Download\".",
+        "msg_login_not_done": "Baidu login not completed",
+        "msg_login_error_log": "[ERROR] Baidu login: {reason}",
+        "msg_autofill_info": "Restored saved Baidu login: {name}",
+        "msg_autofill_log": "[OK] Restored local Baidu login: {name}",
+        "msg_cookie_check_log": "[{tag}] Baidu login: {name}",
+        "msg_cookie_valid": "Cookie is valid, logged in as: {name}",
+        "msg_read_share": "\n>>> Loading share: {url}",
+        "msg_share_title": "[OK] Share title: {title}  Author: {author}  {count} item(s)",
+        "msg_share_title_baidu": "[OK] Share title: {title}  {count} item(s)",
+        "msg_baidu_state": "[i] Baidu login status: {state}",
+        "msg_baidu_logged_ok": "Logged in as {name}",
+        "msg_login_dir_fail": "[!] Failed to list with login cookie ({err}); retrying as guest",
+        "msg_cookie_expired": "[!] Cookie invalid or expired; listing as guest. Click \"Baidu Login\" before downloading",
+        "msg_guest_list": "[i] Not logged in: files can be listed; click \"Baidu Login\" before downloading",
+        "msg_start_download": "\n>>> Starting download of {count} file(s) -> {out}",
+        "log_cancelled": "[i] Cancelled",
+        "log_skip": "    [SKIP] File already exists",
+        "log_copy": "    [COPY] Reused downloaded file with the same name",
+        "log_ok_file": "    [OK] {size} -> {dest}",
+        "log_fail_file": "    [FAIL] Download incomplete (click \"Start Download\" again to resume)",
+        "msg_stop_direct": "    [STOP] Direct URL request rejected: {msg}",
+        "status_risk": "Baidu risk control: {msg}",
+        "msg_refused_direct": "    [STOP] {reason}: Baidu refused the direct download; save the file to your own netdisk or get SVIP",
+        "status_refused_direct": "Baidu refused direct download ({reason}): save to your netdisk or get SVIP",
+        "reason_get_direct": "Failed to get direct URL: {msg}",
+        "reason_no_resume": "Server does not support resume; downloading from the beginning",
+        "reason_stream_end": "Data stream ended early",
+        "log_stalled": "    [STOP] No progress after {count} attempts: {reason}",
+        "status_stalled": "Download stalled. Update the Baidu Cookie or click \"List Files\" again and retry",
+        "log_retry": "    [Retry {attempt}] Downloaded {have}, {reason}, retrying in {delay}s",
+        "status_retry": "Auto-reconnect (attempt {attempt}): {have} downloaded · {reason} · retrying in {delay}s",
+        "reason_partial": "Chunked download interrupted; kept {size}",
+        "reason_chunk_range": "Content-Range does not match the requested range",
+        "reason_chunk_http": "Chunk request returned HTTP {code}",
+        "reason_http403": "HTTP 403 (error_code {code})",
+        "reason_range_mismatch": "Content-Range does not match the requested range",
+    },
+}
+
+# 后端模块（baidu_dl / baidu_login / quark_dl）返回的中文提示 → 英文
+BACKEND_REPLACEMENTS = [
+    ("取直链失败（errno=-20：百度要求安全验证，请在浏览器登录 pan.baidu.com 完成验证码后重试）",
+     "Failed to get direct URL (errno=-20: Baidu requires security verification; sign in to pan.baidu.com in a browser, complete the CAPTCHA and retry)"),
+    ("提取码验证失败", "Access code verification failed"),
+    ("请检查提取码", "Please check the access code"),
+    ("无法从输入中解析出百度分享 ID", "Cannot parse Baidu share ID from the input"),
+    ("无法从输入中解析出分享 ID", "Cannot parse share ID from the input"),
+    ("分享页解析失败：可能是链接失效或需要登录", "Failed to parse share page: the link may have expired or require login"),
+    ("获取分享签名失败", "Failed to get share signature"),
+    ("获取 stoken 失败", "Failed to get stoken"),
+    ("列目录失败", "Failed to list directory"),
+    ("取直链失败", "Failed to get direct URL"),
+    ("违规操作，无法下载", "Operation violates policy; download not allowed"),
+    ("验证码输入错误，请重试", "Incorrect CAPTCHA, please retry"),
+    ("缺少 playwright 依赖，请运行：", "Missing playwright dependency, run: "),
+    ("已打开百度登录窗口，请扫码或输入账号密码登录…", "Baidu login window opened. Scan the QR code or enter your credentials..."),
+    ("检测到登录成功，正在校验账号…", "Login detected, verifying account..."),
+    ("百度登录成功：", "Baidu login succeeded: "),
+    ("等待登录：请在弹出的浏览器窗口扫码或输入账号密码…", "Waiting for login: scan the QR code or enter your credentials in the browser window..."),
+    ("已关闭登录窗口，未取得登录态", "Login window closed without obtaining credentials"),
+    ("登录窗口异常：", "Login window error: "),
+    ("等待登录超时（", "Login timed out after "),
+    (" 秒）", " seconds)"),
+    ("启动登录窗口失败：", "Failed to open login window: "),
+    ("登录异常：", "Login error: "),
+    ("分享不存在", "share does not exist"),
+    ("分享标题：", "Share title: "),
+    ("分享者：", "Author: "),
+    ("已登录：", "Logged in as: "),
+    ("未登录", "Not logged in"),
+]
+
+BACKEND_REGEX = [
+    (r"共 (\d+) 项", lambda m: f"{m.group(1)} item(s)"),
+    (r"已登录 (\S+)", lambda m: f"Logged in as {m.group(1)}"),
+]
+
+
+def normalize_lang(value) -> str:
+    """把 zh-CN / en_US / 中文 / English 等归一到 zh 或 en；不认识返回空串。"""
+    if not value:
+        return ""
+    v = str(value).strip().lower()
+    if v in ("zh", "cn", "zh-cn", "zh_cn", "zh-tw", "zh-tw", "chinese", "中文", "简体中文"):
+        return "zh"
+    if v in ("en", "us", "en-us", "en_us", "en-gb", "english", "英文", "英语"):
+        return "en"
+    return ""
+
+
+def detect_lang() -> str:
+    env = normalize_lang(os.environ.get("PAN_DL_LANG"))
+    if env:
+        return env
+    try:
+        with open(PREF_PATH, "r", encoding="utf-8") as f:
+            saved = normalize_lang(json.load(f).get("lang"))
+        if saved:
+            return saved
+    except Exception:
+        pass
+    if os.name == "nt":
+        try:
+            import ctypes
+            lid = ctypes.windll.kernel32.GetUserDefaultUILanguage()
+            primary = lid & 0xFF
+            if primary == 0x04:
+                return "zh"
+            if primary == 0x09:
+                return "en"
+        except Exception:
+            pass
+    loc = (locale.getdefaultlocale()[0] or "").lower()
+    if loc.startswith("zh"):
+        return "zh"
+    if loc.startswith("en"):
+        return "en"
+    return DEFAULT_LANG
+
+
+def save_lang(lang: str) -> None:
+    code = normalize_lang(lang) or DEFAULT_LANG
+    try:
+        os.makedirs(os.path.dirname(PREF_PATH), exist_ok=True)
+        with open(PREF_PATH, "w", encoding="utf-8") as f:
+            json.dump({"lang": code}, f)
+    except Exception:
+        pass
+
+
+class Translator:
+    def __init__(self, lang: str = None):
+        self.lang = normalize_lang(lang) or detect_lang()
+
+    def set_lang(self, lang: str) -> None:
+        self.lang = normalize_lang(lang) or DEFAULT_LANG
+
+    @property
+    def ui_font(self) -> str:
+        return "Segoe UI" if self.lang == "en" else "Microsoft YaHei UI"
+
+    def t(self, key: str, **kwargs) -> str:
+        text = STRINGS.get(self.lang, {}).get(key)
+        if text is None:
+            text = STRINGS["zh"].get(key, key)
+        return text.format(**kwargs) if kwargs else text
+
+    def backend(self, msg: str) -> str:
+        """把后端模块返回的中文诊断信息转成英文（en 模式）；zh 模式原样返回。"""
+        if self.lang != "en" or not msg:
+            return msg
+        out = str(msg)
+        for zh, en in BACKEND_REPLACEMENTS:
+            if zh in out:
+                out = out.replace(zh, en)
+        out = (out.replace("（", " (").replace("）", ")")
+                  .replace("：", ": ").replace("，", ", "))
+        for pattern, repl in BACKEND_REGEX:
+            out = re.sub(pattern, repl, out)
+        return out
