@@ -57,22 +57,28 @@ def _risk_from_http(status, body=""):
 
 
 def _probe_blocked(session, url, headers, want_bytes, cancel, deadline, probe_timeout):
-    """在后台线程中执行受白名单保护的 Range 探针。
+    """在后台线程中执行受白名单保护的 Range 探针（可真正取消）。
 
-    主线程用单调时钟等待至 deadline 就返回，无论响应是否以慢速滴灌（trickle）数据，
-    整个探针（连接 + 跳转 + 响应头 + 正文）都不超过 probe_timeout。
+    主线程用单调时钟等待至 deadline；一旦超时或用户取消，立即置停止位、
+    主动关闭底层响应（socket）并等待线程退出，确保探针不会在超时后继续后台读网络。
+    连接/响应头阶段的 socket 超时收紧到 min(2.0, budget)，保证预算内自行结束。
     """
     import threading
 
+    stop = threading.Event()
     box = {"status_code": 0, "got": 0, "range_ok": False,
-           "error": "", "blocked": False, "body": ""}
+           "error": "", "blocked": False, "body": "", "resp": None,
+           "cancelled": False, "done": False}
 
     def work():
         try:
             budget = max(0.2, deadline - time.monotonic())
             with url_guard.guarded_get(
                     session, url, headers=headers, stream=True,
-                    timeout=(min(4.0, budget), min(2.0, budget))) as r:
+                    timeout=(min(2.0, budget), min(1.0, budget))) as r:
+                box["resp"] = r
+                if stop.is_set():
+                    return
                 box["status_code"] = r.status_code
                 if r.status_code >= 400:
                     box["body"] = url_guard.read_prefix(r, 400)
@@ -80,7 +86,7 @@ def _probe_blocked(session, url, headers, want_bytes, cancel, deadline, probe_ti
                 box["range_ok"] = (r.status_code == 206)
                 got = 0
                 for ch in r.iter_content(CHUNK):
-                    if cancel is not None and cancel.is_set():
+                    if stop.is_set() or (cancel is not None and cancel.is_set()):
                         break
                     if ch:
                         got += len(ch)
@@ -90,14 +96,39 @@ def _probe_blocked(session, url, headers, want_bytes, cancel, deadline, probe_ti
                         break
                 box["got"] = got
         except url_guard.BlockedURL as e:
-            box["blocked"] = True
-            box["error"] = str(e)[:140]
+            if not stop.is_set():
+                box["blocked"] = True
+                box["error"] = str(e)[:140]
         except Exception as e:
-            box["error"] = str(e)[:140]
+            if not stop.is_set():
+                box["error"] = str(e)[:140]
+        finally:
+            box["done"] = True
 
     th = threading.Thread(target=work, daemon=True)
     th.start()
-    th.join(timeout=max(0.05, deadline - time.monotonic()))
+
+    # 主线程等待：正常完成 / deadline / 用户取消，任一发生即停止后台探针
+    while True:
+        if box["done"]:
+            break
+        if cancel is not None and cancel.is_set():
+            break
+        if time.monotonic() >= deadline:
+            break
+        time.sleep(min(0.05, max(0.01, deadline - time.monotonic())))
+
+    if not box["done"]:
+        box["cancelled"] = True
+        stop.set()
+        r = box.get("resp")
+        if r is not None:
+            try:
+                r.close()  # 关闭底层 socket，令被阻塞的读取立即出错退出（真正取消）
+            except Exception:
+                pass
+        th.join(timeout=1.0)
+
     return box
 
 
