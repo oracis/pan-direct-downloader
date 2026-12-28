@@ -60,8 +60,10 @@ def _probe_blocked(session, url, headers, want_bytes, cancel, deadline, probe_ti
     """在后台线程中执行受白名单保护的 Range 探针（可真正取消）。
 
     主线程用单调时钟等待至 deadline；一旦超时或用户取消，立即置停止位、
-    主动关闭底层响应（socket）并等待线程退出，确保探针不会在超时后继续后台读网络。
-    连接/响应头阶段的 socket 超时收紧到 min(2.0, budget)，保证预算内自行结束。
+    主动关闭底层响应（socket），并**等待 worker 真正退出后才返回**，
+    保证返回时不再有后台网络 worker 存活。
+    连接/响应头阶段的 socket 超时收紧到 min(1.0, budget)，读取超时 min(0.5, budget)，
+    因此最坏额外等待约 1 秒。
     """
     import threading
 
@@ -75,7 +77,7 @@ def _probe_blocked(session, url, headers, want_bytes, cancel, deadline, probe_ti
             budget = max(0.2, deadline - time.monotonic())
             with url_guard.guarded_get(
                     session, url, headers=headers, stream=True,
-                    timeout=(min(2.0, budget), min(1.0, budget))) as r:
+                    timeout=(min(1.0, budget), min(0.5, budget))) as r:
                 box["resp"] = r
                 if stop.is_set():
                     return
@@ -127,7 +129,9 @@ def _probe_blocked(session, url, headers, want_bytes, cancel, deadline, probe_ti
                 r.close()  # 关闭底层 socket，令被阻塞的读取立即出错退出（真正取消）
             except Exception:
                 pass
-        th.join(timeout=1.0)
+        # 等 worker 真正退出后再返回：从不留下后台网络线程
+        while not box["done"]:
+            time.sleep(0.02)
 
     return box
 

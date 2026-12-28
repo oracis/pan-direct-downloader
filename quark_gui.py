@@ -1601,10 +1601,12 @@ class App:
     def _format_export(self, pairs, fmt):
         headers = [(k, v) for k, v in self._export_headers() if v]
         lines = [
-            "# 仅官方域名直链（导出前已通过白名单校验）；curl / aria2c 自行跟随跳转，"
-            "无法保留本器的逐跳域名白名单与跨源凭据剥离，如需白名单保护请用本器下载。",
-            "# Official-domain links only (allowlist-checked); curl/aria2c follow redirects "
-            "themselves without the per-hop allowlist or credential stripping.",
+            "# 仅官方域名直链（导出前已通过本器白名单校验）；导出命令已禁用自动跟随跳转"
+            "（curl 不带 -L，aria2c --max-redirect=0），不会跟随白名单外的跳转目标；"
+            "百度直链若需 302 跳转则无法用导出命令下载，请用本器下载。",
+            "# Official-domain links only (allowlist-checked by this app); exported commands do not follow redirects "
+            "(curl without -L, aria2c --max-redirect=0); Baidu links requiring a 302 cannot be fetched by exported "
+            "commands - use this app instead.",
         ]
         for path, url in pairs:
             name = os.path.basename(path)
@@ -1612,13 +1614,14 @@ class App:
                 lines.append(f"# {path}")
                 lines.append(url)
             elif fmt in ("aria2", "aria2c"):
-                parts = ["aria2c", "-c", "-x8", "-s8", f"--out={self._q(name)}"]
+                parts = ["aria2c", "-c", "-x8", "-s8", "--max-redirect=0",
+                         f"--out={self._q(name)}"]
                 for k, v in headers:
                     parts.append(f'--header={self._q(k + ": " + v)}')
                 parts.append(self._q(url))
                 lines.append(" ".join(parts))
             else:
-                parts = ["curl", "-L", "-C", "-", "-o", self._q(name)]
+                parts = ["curl", "-C", "-", "-o", self._q(name)]
                 for k, v in headers:
                     parts.extend(["-H", self._q(k + ": " + v)])
                 parts.append(self._q(url))
