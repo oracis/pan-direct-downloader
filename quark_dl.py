@@ -130,7 +130,7 @@ class QuarkShare:
     # ---- 步骤 1：换取游客 stoken ----
     def get_stoken(self) -> str:
         payload = {"pwd_id": self.pwd_id, "passcode": self.passcode}
-        r = self.session.post(TOKEN_URL, json=payload, timeout=TIMEOUT)
+        r = url_guard.guarded_post(self.session, TOKEN_URL, json=payload, timeout=TIMEOUT)
         d = r.json()
         if d.get("code") != 0 or not (d.get("data") or {}).get("stoken"):
             msg = d.get("message") or d.get("msg") or "unknown"
@@ -162,7 +162,8 @@ class QuarkShare:
                 "share_fid_token": fid_token,
                 "_page": page, "_size": 50,
             }
-            r = self.session.get(DETAIL_URL, params=params, timeout=TIMEOUT)
+            r = url_guard.guarded_get(self.session, DETAIL_URL, params=params,
+                                      timeout=TIMEOUT)
             d = r.json()
             if d.get("code") != 0:
                 raise RuntimeError(f"列目录失败（code={d.get('code')}）：{d.get('message')}")
@@ -229,14 +230,17 @@ class QuarkShare:
             "pwd_id": self.pwd_id, "stoken": self.stoken,
         }
         try:
-            r = self.session.get(RICH_PREVIEW_URL, params=params,
-                                 headers=headers, timeout=TIMEOUT)
+            r = url_guard.guarded_get(self.session, RICH_PREVIEW_URL,
+                                      params=params, headers=headers,
+                                      timeout=TIMEOUT)
             if "text/html" in r.headers.get("Content-Type", "").lower():
                 return None
             d = r.json()
             if d.get("code") != 0:
                 return None
             return (d.get("data") or {}).get("download_url") or None
+        except url_guard.BlockedURL:
+            raise
         except Exception:
             return None
 
@@ -257,8 +261,10 @@ class QuarkShare:
                 "supports": "fmp4,m3u8,dolby_vision",
             }
             try:
-                r = self.session.get(base + "/share/sharepage/video/preview",
-                                     params=params, headers=headers, timeout=TIMEOUT)
+                r = url_guard.guarded_get(self.session,
+                                          base + "/share/sharepage/video/preview",
+                                          params=params, headers=headers,
+                                          timeout=TIMEOUT)
                 if "text/html" in r.headers.get("Content-Type", "").lower():
                     continue
                 d = r.json()
@@ -269,6 +275,8 @@ class QuarkShare:
                 for v in _iter_video_urls(data):
                     if "drive.quark.cn" in v or "dl-c-" in v:
                         return v
+            except url_guard.BlockedURL:
+                raise
             except Exception:
                 continue
         return None

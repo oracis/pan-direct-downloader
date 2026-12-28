@@ -1588,6 +1588,20 @@ class App:
             t = t.replace(ch, "\\" + ch)
         return '"' + t + '"'
 
+    @staticmethod
+    def _safe_export_name(s):
+        """导出命令中的文件名白名单：仅保留字母数字（含中文）与空格 . _ - ( ) [ ] + , @ #，
+        其它 shell / PowerShell 元字符（$ ` ' " & | ; < > 等）一律替换为 _，
+        防止分享方控制的文件名在导出命令被粘贴到 PowerShell / POSIX shell 时注入。"""
+        out = []
+        for ch in str(s):
+            if ch.isalnum() or ch in " ._-()[]+,@#":
+                out.append(ch)
+            else:
+                out.append("_")
+        r = "".join(out).strip()
+        return r or "file"
+
     def _export_headers(self):
         """导出命令所需的请求头（百度登录态必须携带 Cookie / Referer）。"""
         if isinstance(self.share, baidu_dl.BaiduShare):
@@ -1610,18 +1624,19 @@ class App:
         ]
         for path, url in pairs:
             name = os.path.basename(path)
+            out_name = self._safe_export_name(name)
             if fmt == "urls":
                 lines.append(f"# {path}")
                 lines.append(url)
             elif fmt in ("aria2", "aria2c"):
                 parts = ["aria2c", "-c", "-x8", "-s8", "--max-redirect=0",
-                         f"--out={self._q(name)}"]
+                         f"--out={self._q(out_name)}"]
                 for k, v in headers:
                     parts.append(f'--header={self._q(k + ": " + v)}')
                 parts.append(self._q(url))
                 lines.append(" ".join(parts))
             else:
-                parts = ["curl", "-C", "-", "-o", self._q(name)]
+                parts = ["curl", "-C", "-", "-o", self._q(out_name)]
                 for k, v in headers:
                     parts.extend(["-H", self._q(k + ": " + v)])
                 parts.append(self._q(url))
