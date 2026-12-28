@@ -56,6 +56,51 @@ def _risk_from_http(status, body=""):
     return "ok", ""
 
 
+def _probe_blocked(session, url, headers, want_bytes, cancel, deadline, probe_timeout):
+    """在后台线程中执行受白名单保护的 Range 探针。
+
+    主线程用单调时钟等待至 deadline 就返回，无论响应是否以慢速滴灌（trickle）数据，
+    整个探针（连接 + 跳转 + 响应头 + 正文）都不超过 probe_timeout。
+    """
+    import threading
+
+    box = {"status_code": 0, "got": 0, "range_ok": False,
+           "error": "", "blocked": False, "body": ""}
+
+    def work():
+        try:
+            budget = max(0.2, deadline - time.monotonic())
+            with url_guard.guarded_get(
+                    session, url, headers=headers, stream=True,
+                    timeout=(min(4.0, budget), min(2.0, budget))) as r:
+                box["status_code"] = r.status_code
+                if r.status_code >= 400:
+                    box["body"] = url_guard.read_prefix(r, 400)
+                    return
+                box["range_ok"] = (r.status_code == 206)
+                got = 0
+                for ch in r.iter_content(CHUNK):
+                    if cancel is not None and cancel.is_set():
+                        break
+                    if ch:
+                        got += len(ch)
+                        if got >= want_bytes:
+                            break
+                    if time.monotonic() >= deadline:
+                        break
+                box["got"] = got
+        except url_guard.BlockedURL as e:
+            box["blocked"] = True
+            box["error"] = str(e)[:140]
+        except Exception as e:
+            box["error"] = str(e)[:140]
+
+    th = threading.Thread(target=work, daemon=True)
+    th.start()
+    th.join(timeout=max(0.05, deadline - time.monotonic()))
+    return box
+
+
 def run_precheck(share, picked, out_dir, max_workers=8, limit_kb=0,
                  cancel=None, probe_bytes=PROBE_BYTES, probe_timeout=PROBE_TIMEOUT):
     """执行体检，返回语言中性的结构化结果 dict。不抛异常（错误装进 result）。"""
@@ -119,41 +164,30 @@ def run_precheck(share, picked, out_dir, max_workers=8, limit_kb=0,
     size = max(1, int(entry.get("size", 0) or 0))
     end = min(size - 1, probe_bytes - 1)
     headers = {"Range": f"bytes=0-{end}"} if end > 0 else {}
+    want = end + 1 if end > 0 else probe_bytes
     t0 = time.monotonic()
-    try:
-        with url_guard.guarded_get(session, url, headers=headers,
-                                   stream=True, timeout=(10, probe_timeout)) as r:
-            res["status_code"] = r.status_code
-            if r.status_code >= 400:
-                res["risk_state"], res["risk_msg"] = _risk_from_http(r.status_code, url_guard.read_prefix(r, 400))
-                res["verdict"] = "block"
-                res["recommend_workers"] = 1 if res["risk_state"] == "captcha" else min(2, cap)
-                return res
-            res["range_ok"] = (r.status_code == 206)
-            got = 0
-            deadline = t0 + probe_timeout
-            for ch in r.iter_content(CHUNK):
-                if cancel is not None and cancel.is_set():
-                    break
-                if ch:
-                    got += len(ch)
-                    if got >= (end + 1 if end > 0 else probe_bytes):
-                        break
-                if time.monotonic() >= deadline:
-                    break
-            elapsed = max(0.001, time.monotonic() - t0)
-            res["probe_bytes"] = got
-            res["speed_bps"] = got / elapsed
-    except url_guard.BlockedURL as e:
-        res["risk_state"], res["risk_msg"] = "fail", str(e)[:140]
+    deadline = t0 + probe_timeout
+    box = _probe_blocked(session, url, headers, want, cancel, deadline, probe_timeout)
+    elapsed = min(probe_timeout, max(0.001, time.monotonic() - t0))
+    res["status_code"] = box["status_code"]
+    if box["blocked"]:
+        res["risk_state"], res["risk_msg"] = "fail", box["error"]
         res["verdict"] = "block"
         res["recommend_workers"] = 1
         return res
-    except Exception as e:
-        res["risk_state"], res["risk_msg"] = "fail", str(e)[:140]
+    if box["status_code"] >= 400:
+        res["risk_state"], res["risk_msg"] = _risk_from_http(box["status_code"], box["body"])
+        res["verdict"] = "block"
+        res["recommend_workers"] = 1 if res["risk_state"] == "captcha" else min(2, cap)
+        return res
+    if box["error"] and not box["status_code"]:
+        res["risk_state"], res["risk_msg"] = "fail", box["error"]
         res["verdict"] = "block"
         res["recommend_workers"] = min(2, cap)
         return res
+    res["range_ok"] = box["range_ok"]
+    res["probe_bytes"] = box["got"]
+    res["speed_bps"] = box["got"] / elapsed
 
     # 限速设置生效时，用更小的吞吐估算 ETA，避免体检与实测落差过大
     eff_bps = res["speed_bps"]

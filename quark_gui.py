@@ -1098,20 +1098,6 @@ class App:
                                  note="已存在，跳过 / already present")
                 continue
 
-            dup = self._find_dup(done_map, e, dest)
-            if dup:
-                os.makedirs(os.path.dirname(dest), exist_ok=True)
-                import shutil
-                shutil.copyfile(dup, dest)
-                self._post("log", self.t("log_copy"))
-                done_map[e["fid"]] = dest
-                skip += 1
-                done_bytes += e["size"]
-                if recorder:
-                    recorder.add(rel, e["size"], e["size"], ok=True, skipped=True,
-                                 note="复用同尺寸文件 / copied from duplicate")
-                continue
-
             base_done = done_bytes
             t_file = time.time()
             rec = {"digest": None, "verify_ok": None, "verify_info": ""}
@@ -1160,14 +1146,6 @@ class App:
             self._post("paused", ok, fail, skip, out_root, failed, out_root)
         else:
             self._post("done", ok, fail, skip, out_root, failed, out_root)
-
-    @staticmethod
-    def _find_dup(done_map, entry, dest):
-        for path in done_map.values():
-            if (os.path.basename(path) == os.path.basename(dest)
-                    and os.path.getsize(path) == entry["size"]):
-                return path
-        return None
 
     def _download_auto(self, qs, entry, dest, expect_size, progress_cb,
                        auto_retry=True, parallel=True, max_workers=8, limiter=None, record=None):
@@ -1603,7 +1581,12 @@ class App:
     # ------------------------------------------------------------ 导出直链 / 命令
     @staticmethod
     def _q(s):
-        return '"' + str(s).replace('"', '\\"') + '"'
+        """把值包成安全 shell 双引号字符串：转义反斜、双引号、$、`、! 与换行，
+        避免分享方控制的文件名在导出命令被运行时注入命令。"""
+        t = str(s).replace("\r", " ").replace("\n", " ")
+        for ch in ("\\", '"', "$", "`", "!"):
+            t = t.replace(ch, "\\" + ch)
+        return '"' + t + '"'
 
     def _export_headers(self):
         """导出命令所需的请求头（百度登录态必须携带 Cookie / Referer）。"""

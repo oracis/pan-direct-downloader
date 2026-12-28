@@ -25,6 +25,9 @@ class ReportRecorder:
 
     def add(self, path, size, expect_size=0, ok=True, skipped=False,
             digest=None, verify_ok=None, verify_info="", elapsed=0.0, note=""):
+        # 权威摘要校验明确失败时，任何条目都不得标为通过
+        if verify_ok is False:
+            ok = False
         self.items.append({
             "path": path, "size": size, "expect_size": expect_size,
             "ok": bool(ok), "skipped": bool(skipped),
@@ -56,7 +59,12 @@ class ReportRecorder:
             f"{ok} succeeded, {fail} failed, {skip} skipped, {total:,} bytes, {total_time:.1f}s"))
         L.append("=" * 74)
         for idx, x in enumerate(self.items, 1):
-            status = "跳过 SKIP" if x["skipped"] else ("通过 OK" if x["ok"] else "失败 FAIL")
+            if x["skipped"]:
+                status = "跳过 SKIP"
+            elif x["verify_ok"] is False:
+                status = "失败 FAIL · 校验不通过" if zh else "FAILED FAIL (verification failed)"
+            else:
+                status = "通过 OK" if x["ok"] else "失败 FAIL"
             L.append(f"[{idx:02d}] [{status}] {x['path']}")
             size_line = (f"     大小: {x['size']:,} bytes" + (f" / 预期 {x['expect_size']:,}" if x["expect_size"] else "")
                          if zh else
@@ -66,6 +74,8 @@ class ReportRecorder:
                 L.append(f"     {'服务端权威摘要':<12}: {x['digest']}" if zh else f"     {'Server digest':<12}: {x['digest']}")
                 if x["verify_info"] and x["verify_ok"] is True:
                     L.append(f"     {'本地实测一致':<12}: {x['verify_info']}" if zh else f"     {'Local verified':<12}: {x['verify_info']}")
+                elif x["verify_ok"] is False:
+                    L.append(f"     {'本地实测不一致':<12}: {x['verify_info']}" if zh else f"     {'Local mismatch':<12}: {x['verify_info']}")
                 elif x["verify_ok"] is None:
                     L.append(f"     {'本地未验证':<12}: {x['verify_info'] or 'unverified'}" if zh else f"     {'Unverified':<12}: {x['verify_info'] or 'unverified'}")
             elif not x["skipped"] and x["ok"]:

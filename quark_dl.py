@@ -404,9 +404,8 @@ def cmd_download(qs: QuarkShare, args):
         print("\n[dry-run] 未实际下载。")
         return
 
-    # 去重：相同 fid 或 相同(size+文件名) 只下一次，其余复制
+    # 去重只按已存在文件跳过；不再按同名同大小直接复制，避免绕过权威摘要校验
     out_root = os.path.abspath(args.output)
-    done_map: Dict[str, str] = {}
     ok = fail = 0
     for i, e in enumerate(files, 1):
         rel = e["path"]
@@ -415,16 +414,6 @@ def cmd_download(qs: QuarkShare, args):
         # 已存在且大小一致
         if os.path.exists(dest) and os.path.getsize(dest) == e["size"]:
             print("    [skip] 已存在")
-            done_map[e["fid"]] = dest
-            ok += 1
-            continue
-        # 复用已下载的同 size 文件
-        dup = _find_dup(done_map, e, dest)
-        if dup:
-            os.makedirs(os.path.dirname(dest), exist_ok=True)
-            shutil.copyfile(dup, dest)
-            print(f"    [copy] 复用 {os.path.basename(dup)}")
-            done_map[e["fid"]] = dest
             ok += 1
             continue
         url = qs.get_direct_url(e["fid"], e["tok"])
@@ -434,22 +423,12 @@ def cmd_download(qs: QuarkShare, args):
             continue
         if qs.download(url, dest, e["size"], resume=not args.no_resume):
             print(f"    [OK] {human_size(e['size'])} -> {dest}")
-            done_map[e["fid"]] = dest
             ok += 1
         else:
             print("    [FAIL] 下载未完成")
             fail += 1
 
     print(f"\n结果：成功 {ok}，失败 {fail}，输出目录 {out_root}")
-
-
-def _find_dup(done_map: Dict[str, str], entry: dict, dest: str) -> Optional[str]:
-    """在已下载文件中找同名同大小的副本。"""
-    for path in done_map.values():
-        if (os.path.basename(path) == os.path.basename(dest)
-                and os.path.getsize(path) == entry["size"]):
-            return path
-    return None
 
 
 # ---------------------------------------------------------------- CLI
