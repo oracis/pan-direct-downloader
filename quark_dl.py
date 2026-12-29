@@ -293,6 +293,20 @@ class QuarkShare:
             return video
         return None
 
+    def probe_digest(self, fid: str, fid_token: str) -> Optional[Tuple[str, object]]:
+        """只取响应头里的服务端权威摘要（Range: bytes=0-0，不下行整文件）。"""
+        url = self.get_direct_url(fid, fid_token)
+        if not url:
+            return None
+        dl = requests.Session()
+        dl.headers.update({"User-Agent": GUEST_UA, "Accept": "*/*"})
+        try:
+            with url_guard.guarded_get(dl, url, headers={"Range": "bytes=0-0"},
+                                       stream=True, timeout=(15, 30)) as r:
+                return crc64_utils.digest_from_headers(r.headers)
+        except Exception:
+            return None
+
     # ---- 下载 ----
     def download(self, url: str, dest: str, expect_size: int = 0,
                  resume: bool = True) -> bool:
@@ -412,18 +426,26 @@ def cmd_download(qs: QuarkShare, args):
         print("\n[dry-run] 未实际下载。")
         return
 
-    # 去重只按已存在文件跳过；不再按同名同大小直接复制，避免绕过权威摘要校验
+    # 已存在文件不再只凭大小判成功：跳过前按服务端权威摘要复核
     out_root = os.path.abspath(args.output)
-    ok = fail = 0
+    ok = fail = skip = unverified = 0
     for i, e in enumerate(files, 1):
         rel = e["path"]
         dest = os.path.join(out_root, *[safe_name(p) for p in rel.split("/")])
         print(f"\n[{i}/{len(files)}] {rel}")
-        # 已存在且大小一致
         if os.path.exists(dest) and os.path.getsize(dest) == e["size"]:
-            print("    [skip] 已存在")
-            ok += 1
-            continue
+            dig = qs.probe_digest(e["fid"], e["tok"])
+            vok, vinfo = crc64_utils.verify_digest(dest, dig)
+            if vok is True:
+                print(f"    [skip] 已存在，摘要校验通过：{vinfo}")
+                skip += 1
+                continue
+            if vok is None:
+                print("    [skip] 已存在，未验证（未取得服务端权威摘要或无法计算）")
+                skip += 1
+                unverified += 1
+                continue
+            print(f"    [!] 已存在但摘要不一致（{vinfo}），重新下载")
         url = qs.get_direct_url(e["fid"], e["tok"])
         if not url:
             print("    [FAIL] 无法获取下载直链")
@@ -436,7 +458,7 @@ def cmd_download(qs: QuarkShare, args):
             print("    [FAIL] 下载未完成")
             fail += 1
 
-    print(f"\n结果：成功 {ok}，失败 {fail}，输出目录 {out_root}")
+    print(f"\n结果：成功 {ok}，失败 {fail}，跳过 {skip}（其中未验证 {unverified}），输出目录 {out_root}")
 
 
 # ---------------------------------------------------------------- CLI

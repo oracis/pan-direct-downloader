@@ -39,7 +39,7 @@ class ReportRecorder:
     def summary(self):
         ok = sum(1 for x in self.items if x["ok"] and not x["skipped"])
         skip = sum(1 for x in self.items if x["skipped"])
-        fail = sum(1 for x in self.items if not x["ok"])
+        fail = sum(1 for x in self.items if not x["ok"] and not x["skipped"])
         return ok, fail, skip
 
     def text(self):
@@ -60,7 +60,12 @@ class ReportRecorder:
         L.append("=" * 74)
         for idx, x in enumerate(self.items, 1):
             if x["skipped"]:
-                status = "跳过 SKIP"
+                if x["verify_ok"] is True:
+                    status = "跳过 SKIP · 摘要一致" if zh else "SKIP (digest verified)"
+                elif x["verify_ok"] is False:
+                    status = "跳过 SKIP · 摘要不一致" if zh else "SKIP (digest mismatch)"
+                else:
+                    status = "跳过 SKIP · 未验证" if zh else "SKIP (unverified)"
             elif x["verify_ok"] is False:
                 status = "失败 FAIL · 校验不通过" if zh else "FAILED FAIL (verification failed)"
             else:
@@ -81,15 +86,20 @@ class ReportRecorder:
             elif not x["skipped"] and x["ok"]:
                 L.append("     服务端未提供权威摘要，仅完成大小校验" if zh
                          else "     No server digest available; size check only")
+            elif x["skipped"] and x["verify_ok"] is not True:
+                L.append("     跳过前未取得可核对的服务端权威摘要，未按校验通过计数" if zh
+                         else "     No server digest could be checked before skipping; not counted as verified")
             if x["note"]:
                 L.append(f"     {'备注':<12}: {x['note']}" if zh else f"     {'Note':<12}: {x['note']}")
             if x["elapsed"]:
                 L.append(f"     {'耗时':<12}: {x['elapsed']:.1f}s" if zh else f"     {'Elapsed':<12}: {x['elapsed']:.1f}s")
         L.append("")
         L.append(("说明：CRC64/MD5 为服务端整文件权威摘要，与本地实测逐字节比对；"
-                  "跳过项沿用已存在文件，未重新校验。" if zh else
+                  "跳过项为已存在同大小文件，跳过前同样按服务端摘要复核，"
+                  "摘要不一致会重新下载，取不到摘要的明确记为未验证。" if zh else
                   "Note: CRC64/MD5 are authoritative whole-file server digests compared with local computation; "
-                  "skipped items reuse existing files without re-verification."))
+                  "skipped items are existing same-size files re-verified against the server digest before skipping; "
+                  "a mismatch triggers a fresh download, and missing digests are reported as unverified."))
         return "\n".join(L) + "\n"
 
     def save(self):

@@ -1089,14 +1089,31 @@ class App:
             self._post("log", f"[{idx}/{len(picked)}] {rel}")
 
             if os.path.exists(dest) and os.path.getsize(dest) == e["size"]:
-                self._post("log", self.t("log_skip"))
-                done_map[e["fid"]] = dest
-                skip += 1
-                done_bytes += e["size"]
-                if recorder:
-                    recorder.add(rel, e["size"], e["size"], ok=True, skipped=True,
-                                 note="已存在，跳过 / already present")
-                continue
+                dig, vok, vinfo = self._verify_existing(qs, e, dest)
+                if vok is False:
+                    # 已存在文件与服务端权威摘要不一致：丢弃后重新下载
+                    self._post("log", self.t("log_verify_fail", info=vinfo))
+                    try:
+                        os.remove(dest)
+                    except OSError:
+                        pass
+                else:
+                    self._post("log", self.t("log_skip"))
+                    if vok is True:
+                        self._post("log", self.t("log_verify_ok", info=vinfo))
+                    else:
+                        self._post("log", self.t("log_verify_unver", info=vinfo))
+                    done_map[e["fid"]] = dest
+                    skip += 1
+                    done_bytes += e["size"]
+                    if recorder:
+                        recorder.add(
+                            rel, e["size"], e["size"], ok=True, skipped=True,
+                            digest=dig, verify_ok=vok, verify_info=vinfo,
+                            note=("已存在，摘要校验通过 / already present, digest verified"
+                                  if vok is True else
+                                  "已存在，未验证 / already present, unverified"))
+                    continue
 
             base_done = done_bytes
             t_file = time.time()
@@ -1422,6 +1439,36 @@ class App:
             self.risk_workers = cap if (full or self.risk_workers >= 4) else min(4, cap)
             self.risk_level = 0 if self.risk_workers >= min(8, cap) else 1
             self._post("log", self.t("log_risk_recover", workers=self.risk_workers))
+
+    def _verify_existing(self, qs, entry, dest):
+        """按服务端权威摘要复核已存在的同大小文件，返回 (digest, verify_ok, info)。
+
+        仅发 Range: bytes=0-0 探测响应头，不重新下行文件内容；取得摘要后用
+        verify_digest 与本地文件比对。无法取得摘要或无法计算时 verify_ok=None。
+        """
+        try:
+            url = qs.get_direct_url(entry["fid"], entry["tok"])
+        except url_guard.BlockedURL as ex:
+            return None, None, f"blocked: {str(ex)[:80]}"
+        except Exception as ex:
+            return None, None, f"probe: {str(ex)[:80]}"
+        if not url:
+            return None, None, "no direct url"
+        dig = None
+        try:
+            sess = requests.Session()
+            if isinstance(qs, baidu_dl.BaiduShare):
+                sess.headers.update({"User-Agent": baidu_dl.UA, "Referer": qs.ref})
+                sess.cookies.update(qs.session.cookies)
+            else:
+                sess.headers.update({"User-Agent": GUEST_UA, "Accept": "*/*"})
+            with url_guard.guarded_get(sess, url, headers={"Range": "bytes=0-0"},
+                                       stream=True, timeout=(15, 30)) as r:
+                dig = digest_from_headers(r.headers)
+        except Exception as ex:
+            return None, None, f"probe: {str(ex)[:80]}"
+        ok, info = verify_digest(dest, dig)
+        return dig, ok, info
 
     def _finalize_part(self, part, dest, digest, record=None):
         """校验服务端权威摘要（OSS CRC64 / 百度 MD5 / CRC32）后落盘。"""
